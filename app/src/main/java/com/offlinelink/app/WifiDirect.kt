@@ -98,6 +98,11 @@ internal class WifiDirect(
         if (readyToDiscover) manager?.discoverServices(active, listener(active, "Find Wi-Fi Direct devices"))
     }
 
+    fun host(onFailure: () -> Unit) {
+        val active = channel ?: return onFailure()
+        manager?.createGroup(active, listener(active, "Host an OfflineLink group", failure = onFailure))
+    }
+
     fun connect(candidate: Candidate, onFailure: () -> Unit) {
         val active = channel ?: return onFailure()
         manager?.connect(active, WifiP2pConfig().apply {

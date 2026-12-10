@@ -6,6 +6,8 @@ import android.security.keystore.KeyProperties
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.Signature
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import javax.net.ssl.KeyManagerFactory
@@ -29,6 +31,24 @@ internal object Identity {
         }
         return fingerprint(store.getCertificate(alias) as X509Certificate)
     }
+
+    fun signingIdentity(): Pair<PrivateKey, X509Certificate> {
+        val store = keyStore()
+        return (store.getKey(alias, null) as PrivateKey) to (store.getCertificate(alias) as X509Certificate)
+    }
+
+    fun sign(key: PrivateKey, contents: ByteArray): ByteArray = Signature.getInstance("SHA256withECDSA").run {
+        initSign(key)
+        update(contents)
+        sign()
+    }
+
+    fun verify(certificate: X509Certificate, contents: ByteArray, signature: ByteArray): Boolean =
+        Signature.getInstance("SHA256withECDSA").run {
+            initVerify(certificate.publicKey)
+            update(contents)
+            verify(signature)
+        }
 
     fun fingerprint(certificate: X509Certificate): String = MessageDigest.getInstance("SHA-256")
         .digest(certificate.publicKey.encoded).joinToString("") { "%02x".format(it) }

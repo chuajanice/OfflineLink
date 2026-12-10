@@ -15,25 +15,24 @@ import javax.net.ssl.SSLContext
 internal class DirectTransport(
     private val group: DirectGroup,
     private val profile: Profile,
-    expectedPeer: String?,
-    private val onConnected: (Peer, Link) -> Unit,
-    private val onPacket: (Link, Packet) -> Unit,
-    private val onDisconnected: (Link) -> Unit,
+    private val expectedPeer: String?,
+    private val onConnected: (StreamLink) -> Unit,
+    private val onFrame: (StreamLink, MeshFrame) -> Unit,
+    private val onDisconnected: (StreamLink) -> Unit,
     private val onError: (String) -> Unit
 ) : Closeable {
-    private val reader = Executors.newSingleThreadExecutor()
-    private val writer = Executors.newSingleThreadExecutor()
+    private val acceptor = Executors.newSingleThreadExecutor()
+    private val readers = Executors.newFixedThreadPool(maxNeighbors)
     private val lock = Any()
     @Volatile private var closed = false
-    private var socket: Socket? = null
+    private val sockets = mutableSetOf<Socket>()
     private var server: ServerSocket? = null
-    private var pinnedPeer = expectedPeer
 
     fun start() {
-        reader.execute {
+        acceptor.execute {
             try {
-                val context = Identity.tls(pinnedPeer)
-                if (group.owner) listen(context) else connect(context)
+                val tls = Identity.tls(if (group.owner) null else expectedPeer)
+                if (group.owner) listen(tls) else connect(tls)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             } catch (_: Exception) {
@@ -51,110 +50,103 @@ internal class DirectTransport(
                 listener.bind(InetSocketAddress(group.local, port))
             }
             while (!closed) {
-                listener.accept().use { candidate ->
-                    try {
-                        exchange(context, candidate)
-                    } catch (_: IOException) {
-                        if (!closed) onError("The direct link ended or peer authentication failed. Waiting for a reconnect.")
-                    }
+                val candidate = listener.accept()
+                if (!track(candidate)) {
+                    candidate.close()
+                    continue
                 }
+                runCatching {
+                    readers.execute {
+                        candidate.use {
+                            try {
+                                exchange(context, candidate)
+                            } catch (_: IOException) {
+                                // A client's failed handshake must not interrupt other clients.
+                            } finally {
+                                untrack(candidate)
+                            }
+                        }
+                    }
+                }.onFailure { candidate.close(); untrack(candidate) }
             }
         }
     }
 
     private fun connect(context: SSLContext) {
         var attempts = 0
-        while (!closed && attempts < 5) {
+        var pinned = expectedPeer
+        while (!closed && attempts < 6) {
             try {
-                Socket().use { candidate -> exchange(context, candidate) { attempts = 0 } }
+                Socket().use { candidate ->
+                    if (!track(candidate)) return
+                    try {
+                        candidate.bind(InetSocketAddress(group.local, 0))
+                        candidate.connect(InetSocketAddress(group.host, port), 4200)
+                        exchange(context, candidate, pinned) { peer ->
+                            attempts = 0
+                            pinned = peer.id
+                        }
+                    } finally {
+                        untrack(candidate)
+                    }
+                }
             } catch (_: IOException) {
-                if (!closed) onError("Waiting for the encrypted link to reconnect.")
+                if (!closed && attempts == 0) onError("Waiting for the direct link to reconnect.")
             }
             if (!closed) {
                 attempts++
                 Thread.sleep(1400)
             }
         }
-        if (!closed) onError("Could not reconnect. Disconnect and select the device again.")
+        if (!closed) onError("The group owner is unavailable. Disconnect and rejoin if the group ended.")
     }
 
-    private fun exchange(context: SSLContext, candidate: Socket, connected: () -> Unit = {}) {
-        synchronized(lock) {
-            if (closed) return
-            socket = candidate
-        }
-        try {
-            if (!group.owner) {
-                candidate.bind(InetSocketAddress(group.local, 0))
-                candidate.connect(InetSocketAddress(group.host, port), 4200)
-            }
-            candidate.soTimeout = 5000
-            val tls = context.socketFactory.createSocket(
-                candidate, candidate.inetAddress.hostAddress, candidate.port, true
-            ) as SSLSocket
-            tls.use {
-                tls.useClientMode = !group.owner
-                tls.enabledProtocols = arrayOf("TLSv1.3")
-                if (group.owner) tls.needClientAuth = true
-                tls.startHandshake()
-                val certificate = tls.session.peerCertificates.first() as X509Certificate
-                val peerId = Identity.fingerprint(certificate)
-                if (peerId == profile.id || (pinnedPeer != null && peerId != pinnedPeer)) {
-                    throw IOException("Unexpected peer")
-                }
-                val input = DataInputStream(tls.inputStream.buffered())
-                val output = DataOutputStream(tls.outputStream.buffered())
-                Protocol.write(output, Packet(Kind.HELLO, body = profile.name))
-                val hello = Protocol.read(input)
-                if (hello.kind != Kind.HELLO) throw IOException("Missing peer hello")
-                pinnedPeer = peerId
-                tls.soTimeout = 18_000
-                val link = Link(tls, output, this)
-                connected()
-                onConnected(Peer(peerId, hello.body), link)
+    private fun exchange(context: SSLContext, candidate: Socket, pin: String? = null, connected: (Peer) -> Unit = {}) {
+        candidate.soTimeout = 5000
+        val tls = context.socketFactory.createSocket(candidate, candidate.inetAddress.hostAddress, candidate.port, true) as SSLSocket
+        tls.use {
+            tls.useClientMode = !group.owner
+            tls.enabledProtocols = arrayOf("TLSv1.3")
+            if (group.owner) tls.needClientAuth = true
+            tls.startHandshake()
+            val peerId = Identity.fingerprint(tls.session.peerCertificates.first() as X509Certificate)
+            if (peerId == profile.id || (pin != null && pin != peerId)) throw IOException("Unexpected peer identity")
+            val input = DataInputStream(tls.inputStream.buffered())
+            val output = DataOutputStream(tls.outputStream.buffered())
+            Protocol.write(output, Packet(Kind.HELLO, body = profile.name))
+            val hello = Protocol.read(input)
+            if (hello.kind != Kind.HELLO) throw IOException("Missing peer hello")
+            tls.soTimeout = 18_000
+            val peer = Peer(peerId, hello.body)
+            connected(peer)
+            StreamLink(peer, StreamLink.Radio.WIFI, tls, output).use { link ->
+                onConnected(link)
                 try {
-                    while (!closed) onPacket(link, Protocol.read(input))
+                    link.receive(input, onFrame)
                 } finally {
                     onDisconnected(link)
                 }
             }
-        } finally {
-            synchronized(lock) {
-                if (socket == candidate) socket = null
-            }
         }
     }
 
-    fun send(link: Link, packet: Packet) {
-        if (closed) return
-        runCatching {
-            writer.execute {
-                try {
-                    if (!link.socket.isClosed) Protocol.write(link.output, packet)
-                } catch (_: IOException) {
-                    runCatching { link.socket.close() }
-                }
-            }
-        }
+    private fun track(socket: Socket): Boolean = synchronized(lock) {
+        !closed && sockets.size < maxNeighbors && sockets.add(socket)
+    }
+
+    private fun untrack(socket: Socket) {
+        synchronized(lock) { sockets.remove(socket) }
     }
 
     override fun close() {
         synchronized(lock) {
             closed = true
-            runCatching { socket?.close() }
+            sockets.forEach { runCatching { it.close() } }
             runCatching { server?.close() }
         }
-        reader.shutdownNow()
-        writer.shutdownNow()
+        acceptor.shutdownNow()
+        readers.shutdownNow()
     }
-
-    fun owns(link: Link): Boolean = !closed && link.transport === this
-
-    internal class Link(
-        val socket: SSLSocket,
-        val output: DataOutputStream,
-        val transport: DirectTransport
-    )
 
     private companion object {
         const val port = 39461

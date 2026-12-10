@@ -12,7 +12,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-internal class LocalStore(context: Context) : SQLiteOpenHelper(context, "offlinelink.db", null, 1) {
+internal class LocalStore(context: Context) : SQLiteOpenHelper(context, "offlinelink.db", null, 2) {
     override fun onConfigure(db: SQLiteDatabase) {
         db.setForeignKeyConstraintsEnabled(true)
     }
@@ -34,10 +34,50 @@ internal class LocalStore(context: Context) : SQLiteOpenHelper(context, "offline
         db.execSQL("CREATE INDEX conversation_order ON messages(peer_id, created_at)")
         db.execSQL("CREATE TABLE contact_outbox (peer_id TEXT NOT NULL REFERENCES peers(id), id TEXT PRIMARY KEY, kind TEXT NOT NULL)")
         db.execSQL("CREATE TABLE contact_receipts (peer_id TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(peer_id, id))")
+        createCalls(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        error("Missing OfflineLink database migration from $oldVersion to $newVersion")
+        check(oldVersion == 1 && newVersion == 2)
+        createCalls(db)
+    }
+
+    private fun createCalls(db: SQLiteDatabase) {
+        db.execSQL("""
+            CREATE TABLE calls (
+                id TEXT NOT NULL,
+                peer_id TEXT NOT NULL REFERENCES peers(id),
+                outgoing INTEGER NOT NULL CHECK(outgoing IN (0, 1)),
+                started_at INTEGER NOT NULL,
+                duration INTEGER NOT NULL,
+                result TEXT NOT NULL,
+                PRIMARY KEY(peer_id, id, outgoing)
+            )
+        """.trimIndent())
+        db.execSQL("CREATE INDEX call_order ON calls(started_at)")
+    }
+
+    fun saveCall(call: CallRecord) {
+        writableDatabase.insertWithOnConflict("calls", null, ContentValues().apply {
+            put("id", call.id)
+            put("peer_id", call.peer.id)
+            put("outgoing", if (call.outgoing) 1 else 0)
+            put("started_at", call.startedAt)
+            put("duration", call.durationMillis)
+            put("result", call.result.name)
+        }, SQLiteDatabase.CONFLICT_IGNORE)
+    }
+
+    fun calls(): List<CallRecord> = readableDatabase.rawQuery(
+        "SELECT calls.id, peer_id, name, outgoing, started_at, duration, result FROM calls JOIN peers ON peer_id=peers.id ORDER BY started_at DESC",
+        null
+    ).use {
+        buildList {
+            while (it.moveToNext()) {
+                add(CallRecord(it.getString(0), Peer(it.getString(1), it.getString(2)), it.getInt(3) == 1,
+                    it.getLong(4), it.getLong(5), CallResult.valueOf(it.getString(6))))
+            }
+        }
     }
 
     fun profile(): Profile? = readableDatabase.rawQuery("SELECT id, name, registered_at FROM profile", null).use {
@@ -130,7 +170,7 @@ internal class LocalStore(context: Context) : SQLiteOpenHelper(context, "offline
     }
 
     // The endpoint persists incoming text before acknowledging delivery.
-    fun saveMessage(message: Message) {
+    fun saveMessage(message: Message): Boolean {
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -144,6 +184,7 @@ internal class LocalStore(context: Context) : SQLiteOpenHelper(context, "offline
             }, SQLiteDatabase.CONFLICT_IGNORE)
             if (inserted != -1L && !message.outgoing) markActivity(message.peerId)
             db.setTransactionSuccessful()
+            return inserted != -1L
         } finally {
             db.endTransaction()
         }
