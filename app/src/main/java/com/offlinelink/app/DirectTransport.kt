@@ -103,6 +103,7 @@ internal class DirectTransport(
 
     private fun exchange(context: SSLContext, candidate: Socket, pin: String? = null, connected: (Peer) -> Unit = {}) {
         candidate.soTimeout = 5000
+        candidate.tcpNoDelay = true
         val tls = context.socketFactory.createSocket(candidate, candidate.inetAddress.hostAddress, candidate.port, true) as SSLSocket
         tls.use {
             tls.useClientMode = !group.owner

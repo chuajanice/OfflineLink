@@ -504,19 +504,34 @@ private fun routeLabel(reachable: Reachable?): String = when (val hops = reachab
 
 @Composable
 private fun CallHistory(calls: List<CallRecord>, back: () -> Unit) {
+    val conversations = remember(calls) { groupVoiceHistory(calls) }
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             TextButton(onClick = back) { Text("Back to friends") }
             SectionTitle("Call history")
         }
-        if (calls.isEmpty()) item { Text("Push-to-talk sessions will appear here.") }
-        items(calls, key = { "${it.peer.id}-${it.id}-${it.outgoing}" }) { call ->
-            PeerRow(call.peer, if (call.outgoing) "Outgoing voice" else "Incoming voice") {
+        if (conversations.isEmpty()) item { Text("Push-to-talk conversations will appear here.") }
+        items(conversations, key = { "${it.first.peer.id}-${it.first.id}-${it.first.outgoing}" }) { conversation ->
+            val call = conversation.first
+            val count = conversation.bursts.size
+            PeerRow(call.peer, if (count == 1) {
+                if (call.outgoing) "Outgoing voice" else "Incoming voice"
+            } else "Voice conversation") {
                 val time = remember(call.startedAt) { DateFormat.getDateTimeInstance().format(Date(call.startedAt)) }
-                val result = call.result.name.lowercase().replaceFirstChar { it.uppercase() }
-                Text("$time · $result", style = MaterialTheme.typography.bodySmall)
-                if (call.durationMillis > 0) Text("${(call.durationMillis / 1000).coerceAtLeast(1)} s",
-                    style = MaterialTheme.typography.bodySmall)
+                Text(time, style = MaterialTheme.typography.bodySmall)
+                if (count == 1) {
+                    Text(call.result.name.lowercase().replaceFirstChar { it.uppercase() },
+                        style = MaterialTheme.typography.bodySmall)
+                } else {
+                    Text("${conversation.sent} sent, ${conversation.received} received",
+                        style = MaterialTheme.typography.bodySmall)
+                    if (conversation.interrupted > 0) Text("${conversation.interrupted} interrupted",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                if (conversation.durationMillis > 0) {
+                    Text("${(conversation.durationMillis / 1000).coerceAtLeast(1)} s of audio",
+                        style = MaterialTheme.typography.bodySmall)
+                }
             }
         }
     }

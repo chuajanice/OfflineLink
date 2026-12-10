@@ -7,7 +7,8 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import java.io.Closeable
-import java.util.TreeMap
+import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
@@ -79,14 +80,23 @@ internal class VoiceCapture(onAudio: (ByteArray) -> Unit, onFailure: () -> Unit)
     }
 }
 
-internal class VoicePlayback(onFailure: () -> Unit) : Closeable {
-    private val stopped = AtomicBoolean()
-    private val buffer = TreeMap<Int, ByteArray>()
-    @Volatile private var next = 0
-    @Volatile private var ending = false
-    private val worker = thread(name = "OfflineLink speaker") {
+internal class VoicePlayback(executor: Executor, private val onFinished: (Boolean) -> Unit) : Closeable {
+    private val guard = Object()
+    private val buffer = VoiceBuffer()
+    @Volatile private var stopped = false
+    private var endingAt = Long.MAX_VALUE
+    private var firstFrameAt = Long.MAX_VALUE
+
+    init {
+        executor.execute(::play)
+    }
+
+    private fun play() {
         var track: AudioTrack? = null
+        var samplesWritten = 0L
+        var succeeded = true
         try {
+            var audio = nextFrame(starting = true) ?: return
             val minimum = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
             check(minimum > 0)
             val player = AudioTrack.Builder()
@@ -98,50 +108,89 @@ internal class VoicePlayback(onFailure: () -> Unit) : Closeable {
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
             track = player
-            while (!stopped.get() && !ending && synchronized(buffer) { buffer.size < 3 }) Thread.sleep(10)
-            if (stopped.get()) return@thread
-            synchronized(buffer) { if (buffer.isNotEmpty()) next = buffer.firstKey() }
+            player.setStartThresholdInFrames(voiceFrameSamples)
             player.play()
-            val silence = ShortArray(voiceFrameSamples)
-            var gaps = 0
-            while (!stopped.get()) {
-                val frame = synchronized(buffer) {
-                    if (ending && buffer.isEmpty()) return@synchronized null
-                    if (gaps >= 5 && buffer.isNotEmpty() && buffer.firstKey() > next) next = buffer.firstKey()
-                    buffer.remove(next++)
-                }
-                if (ending && frame == null && synchronized(buffer) { buffer.isEmpty() }) break
-                gaps = if (frame == null) gaps + 1 else 0
-                val samples = frame?.let(MuLaw::decode) ?: silence
+            while (!stopped) {
+                val samples = MuLaw.decode(audio)
                 var offset = 0
-                while (offset < samples.size && !stopped.get()) {
-                    val written = player.write(samples, offset, samples.size - offset, AudioTrack.WRITE_BLOCKING)
-                    check(written > 0)
+                var writeDeadline = now() + 500
+                while (offset < samples.size && !stopped) {
+                    val written = player.write(samples, offset, samples.size - offset, AudioTrack.WRITE_NON_BLOCKING)
+                    check(written >= 0)
+                    if (written == 0) {
+                        check(now() < writeDeadline) { "Audio output stopped accepting samples" }
+                        Thread.sleep(5)
+                        continue
+                    }
                     offset += written
+                    samplesWritten += written
+                    writeDeadline = now() + 500
                 }
+                audio = nextFrame(starting = false) ?: break
             }
+            if (!stopped) waitForPlayedSamples(player, samplesWritten)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
+            succeeded = false
         } catch (_: Exception) {
-            if (!stopped.get()) onFailure()
+            succeeded = false
         } finally {
-            runCatching { track?.stop() }
-            track?.release()
+            track?.let {
+                runCatching { it.stop() }
+                runCatching { it.release() }
+            }
+            onFinished(succeeded && !stopped)
         }
     }
 
-    fun offer(sequence: Int, audio: ByteArray) {
-        synchronized(buffer) {
-            if (sequence in next..(next + 100) && buffer.size < 20) buffer.putIfAbsent(sequence, audio)
+    private fun waitForPlayedSamples(player: AudioTrack, written: Long) {
+        val deadline = now() + player.bufferSizeInFrames * 1000L / sampleRate + 350
+        while (!stopped && player.playbackHeadPosition.toLong() < written) {
+            check(now() < deadline) { "Audio output stopped advancing" }
+            Thread.sleep(10)
         }
     }
 
-    fun drain() {
-        ending = true
+    private fun nextFrame(starting: Boolean): ByteArray? = synchronized(guard) {
+        var gapUntil = Long.MAX_VALUE
+        while (!stopped) {
+            val time = now()
+            val endReached = time >= endingAt
+            if (buffer.size == 0) {
+                if (endReached) return null
+                gapUntil = Long.MAX_VALUE
+                if (endingAt == Long.MAX_VALUE) guard.wait() else guard.wait((endingAt - time).coerceAtLeast(1))
+                continue
+            }
+            if (starting && buffer.size < 3 && time < firstFrameAt + 60 && !endReached) {
+                guard.wait((minOf(firstFrameAt + 60, endingAt) - time).coerceAtLeast(1))
+                continue
+            }
+            if (gapUntil == Long.MAX_VALUE) gapUntil = time + 60
+            buffer.poll(endReached || time >= gapUntil)?.let { return it }
+            guard.wait((minOf(gapUntil, endingAt) - time).coerceAtLeast(1))
+        }
+        null
+    }
+
+    fun offer(sequence: Int, audio: ByteArray): Boolean = synchronized(guard) {
+        if (stopped || now() >= endingAt || !buffer.offer(sequence, audio)) return false
+        if (firstFrameAt == Long.MAX_VALUE) firstFrameAt = now()
+        guard.notifyAll()
+        true
+    }
+
+    fun drain() = synchronized(guard) {
+        endingAt = minOf(endingAt, now() + 120)
+        guard.notifyAll()
     }
 
     override fun close() {
-        stopped.set(true)
-        worker.interrupt()
+        synchronized(guard) {
+            stopped = true
+            guard.notifyAll()
+        }
     }
+
+    private fun now(): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
 }

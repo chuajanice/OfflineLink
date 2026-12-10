@@ -12,8 +12,16 @@ android {
         applicationId = "com.offlinelink.app"
         minSdk = 31
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.2.1"
+        manifestPlaceholders["appLabel"] = "OfflineLink"
+    }
+
+    if (providers.gradleProperty("offlineLinkVoiceTest").isPresent) {
+        buildTypes.getByName("debug") {
+            applicationIdSuffix = ".voicetest"
+            manifestPlaceholders["appLabel"] = "OfflineLink Voice Test"
+        }
     }
 
     compileOptions {

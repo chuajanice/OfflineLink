@@ -23,9 +23,10 @@ internal class StreamLink(
 
     fun send(frame: MeshFrame, live: Boolean = false): Boolean {
         val queued = System.nanoTime()
+        if (live && writer.queue.remainingCapacity() <= 4) return false
         return !closed.get() && runCatching {
             writer.execute {
-                if (live && System.nanoTime() - queued > 220_000_000L) return@execute
+                if (live && System.nanoTime() - queued > 500_000_000L) return@execute
                 try {
                     MeshWire.write(output, frame)
                 } catch (_: IOException) {
