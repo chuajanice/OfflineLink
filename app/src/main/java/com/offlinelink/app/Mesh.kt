@@ -5,7 +5,7 @@ import java.util.Base64
 import java.util.UUID
 import kotlin.math.roundToInt
 
-internal data class Reachable(val peer: Peer, val route: Route, val radio: StreamLink.Radio?)
+internal data class Reachable(val peer: Peer, val route: Route)
 
 internal class Mesh(
     private val profile: Profile,
@@ -14,7 +14,7 @@ internal class Mesh(
     private val onPayload: (Peer, MeshFrame.Mail, ByteArray) -> Unit
 ) {
     private val crypto = MeshCrypto(profile)
-    private val links = mutableMapOf<StreamLink, Neighbor>()
+    private val links = mutableMapOf<String, Neighbor>()
     private val nodes = mutableMapOf<String, KnownNode>()
     private val seenMail = LinkedHashMap<UUID, Long>()
     private val replay = LinkedHashMap<String, ReplayWindow>()
@@ -31,13 +31,9 @@ internal class Mesh(
         }
 
     fun join(link: StreamLink): Boolean {
-        val connectedIds = links.keys.map { it.peer.id }.toSet()
-        if (link.peer.id !in connectedIds && connectedIds.size >= maxNeighbors) return false
-        links.keys.firstOrNull { it.peer.id == link.peer.id && it.radio == link.radio }?.let {
-            links.remove(it)
-            it.close()
-        }
-        links[link] = Neighbor(link)
+        val id = link.peer.id
+        if (id !in links && links.size >= maxNeighbors) return false
+        links.put(id, Neighbor(link))?.link?.close()
         // Synchronize the recent graph on a new link. Data forwarding is a separate opt-in.
         if (relay) nodes.values.filter(::fresh).forEach {
             if (it.frame.remaining > 1) link.send(it.frame.copy(remaining = it.frame.remaining - 1))
@@ -47,11 +43,14 @@ internal class Mesh(
     }
 
     fun leave(link: StreamLink) {
-        if (links.remove(link) != null) announce()
+        if (links[link.peer.id]?.link === link) {
+            links.remove(link.peer.id)
+            announce()
+        }
     }
 
     fun receive(link: StreamLink, frame: MeshFrame) {
-        val neighbor = links[link] ?: return
+        val neighbor = links[link.peer.id]?.takeIf { it.link === link } ?: return
         when (frame) {
             is MeshFrame.Probe -> {
                 if (!frame.echo) link.send(frame.copy(echo = true))
@@ -107,7 +106,7 @@ internal class Mesh(
         }
         nodes[id] = KnownNode(notice, frame, SystemClock.elapsedRealtime())
         if (relay && frame.remaining > 1) {
-            preferredLinks().values.filter { it.link.peer.id != from.peer.id }.forEach { it.link.send(frame.copy(remaining = frame.remaining - 1)) }
+            links.values.filter { it.link.peer.id != from.peer.id }.forEach { it.link.send(frame.copy(remaining = frame.remaining - 1)) }
         }
         recalculate()
     }
@@ -147,7 +146,7 @@ internal class Mesh(
         lastTimestamp = maxOf(System.currentTimeMillis(), lastTimestamp + 1)
         if (links.isNotEmpty()) runCatching {
             val frame = crypto.sign(Topology(relay, edges), lastTimestamp)
-            preferredLinks().values.forEach { it.link.send(frame) }
+            links.values.forEach { it.link.send(frame) }
         }
         recalculate(edges)
     }
@@ -155,12 +154,8 @@ internal class Mesh(
     private fun recalculate(edges: List<Edge> = edges()) {
         val known = nodes.filterValues(::fresh)
         routes = Routing.compute(profile.id, edges, known.mapValues { it.value.notice.topology })
-        val preferred = preferredLinks()
         onRoutes(routes.mapNotNull { (id, route) ->
-            known[id]?.notice?.peer?.let { peer ->
-                val radio = if (route.hops == 1) preferred[route.next]?.link?.radio else null
-                id to Reachable(peer, route, radio)
-            }
+            known[id]?.notice?.peer?.let { peer -> id to Reachable(peer, route) }
         }.toMap())
     }
 
@@ -169,17 +164,13 @@ internal class Mesh(
     private fun edges(): List<Edge> {
         val battery = batteryPercent()
         val penalty = if (battery in 0..20) (21 - battery) * 8 else 0
-        return preferredLinks().map { (id, state) -> Edge(id, (cost(state) + penalty).coerceAtMost(6000)) }
+        return links.map { (id, state) -> Edge(id, (cost(state) + penalty).coerceAtMost(6000)) }
     }
 
-    private fun preferredLinks(): Map<String, Neighbor> = links.values.groupBy { it.link.peer.id }
-        .mapValues { (_, options) -> options.minBy(::cost) }
-
     private fun sendOnLink(id: String, frame: MeshFrame.Mail, realtime: Boolean): Boolean =
-        links.values.filter { it.link.peer.id == id }.sortedBy(::cost).any { it.link.send(frame, realtime) }
+        links[id]?.link?.send(frame, realtime) == true
 
-    private fun cost(state: Neighbor): Int =
-        100 + state.rtt + state.loss * 150 + state.link.radio.penalty
+    private fun cost(state: Neighbor): Int = 100 + state.rtt + state.loss * 150
 
     private data class Neighbor(
         val link: StreamLink, var rtt: Int = 50, var loss: Int = 0,

@@ -8,7 +8,6 @@ import android.content.Context
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
-import java.io.IOException
 import java.security.SecureRandom
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
@@ -16,35 +15,45 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-internal data class PairedPhone(val address: String, val name: String)
+internal enum class BluetoothLinkState { IDLE, CONNECTING, CONNECTED }
+
+internal data class PairedPhone(val address: String, val name: String, val state: BluetoothLinkState)
 
 @SuppressLint("MissingPermission")
-internal class BluetoothBridge(
+internal class BluetoothLinks(
     context: Context,
     private val profile: Profile,
     private val onConnected: (StreamLink) -> Unit,
     private val onFrame: (StreamLink, MeshFrame) -> Unit,
     private val onDisconnected: (StreamLink) -> Unit,
-    private val onError: (String) -> Unit
+    private val onDevicesChanged: () -> Unit,
+    private val onError: (String) -> Unit,
+    private val onUnavailable: (String) -> Unit
 ) : Closeable {
     private val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
     private val listener = Executors.newSingleThreadExecutor()
     private val readers = Executors.newFixedThreadPool(4)
     private val timer = Executors.newSingleThreadScheduledExecutor()
     private val lock = Any()
-    private val sockets = mutableMapOf<String, BluetoothSocket>()
+    private val connections = mutableMapOf<String, Connection>()
     private var server: BluetoothServerSocket? = null
     @Volatile private var closed = false
 
-    fun pairedPhones(): List<PairedPhone> = adapter?.bondedDevices.orEmpty()
-        .map { PairedPhone(it.address, it.name ?: "Paired device") }
-        .sortedBy { it.name }
+    fun pairedPhones(): List<PairedPhone> {
+        val states = synchronized(lock) { connections.mapValues { it.value.state } }
+        return adapter?.bondedDevices.orEmpty().map {
+            PairedPhone(it.address, it.name ?: "Paired device", states[it.address] ?: BluetoothLinkState.IDLE)
+        }.sortedBy { it.name }
+    }
 
     fun start() {
         listener.execute {
             try {
-                val bluetooth = adapter?.takeIf { it.isEnabled } ?: throw IOException("Bluetooth unavailable")
-                bluetooth.listenUsingRfcommWithServiceRecord("OfflineLink bridge", bridgeId).use { active ->
+                val bluetooth = adapter?.takeIf { it.isEnabled } ?: run {
+                    if (!closed) onUnavailable("Turn on Bluetooth and try again.")
+                    return@execute
+                }
+                bluetooth.listenUsingRfcommWithServiceRecord("OfflineLink", serviceId).use { active ->
                     synchronized(lock) {
                         if (closed) return@execute
                         server = active
@@ -55,7 +64,7 @@ internal class BluetoothBridge(
                     }
                 }
             } catch (_: Exception) {
-                if (!closed) onError("Bluetooth bridge unavailable. Confirm Bluetooth is on and toggle the bridge.")
+                if (!closed) onUnavailable("OfflineLink could not listen for Bluetooth connections. Check Bluetooth and try again.")
             }
         }
     }
@@ -64,25 +73,33 @@ internal class BluetoothBridge(
         try {
             val device = adapter?.bondedDevices?.firstOrNull { it.address == address }
                 ?: return onError("Pair this phone in Android Bluetooth settings first.")
-            open(device.createRfcommSocketToServiceRecord(bridgeId), outbound = true)
+            open(device.createRfcommSocketToServiceRecord(serviceId), outbound = true)
         } catch (_: Exception) {
             onError("Could not start the paired Bluetooth link.")
         }
     }
 
+    fun disconnect(address: String) {
+        val connection = synchronized(lock) { connections[address]?.also { it.cancelled = true } }
+        runCatching { connection?.socket?.close() }
+    }
+
     private fun open(socket: BluetoothSocket, outbound: Boolean) {
         val address = socket.remoteDevice.address
+        val connection = Connection(socket)
         val tracked = synchronized(lock) {
-            if (closed || sockets.size >= 4 || address in sockets) false
+            if (closed || connections.size >= 4 || address in connections) false
             else {
-                sockets[address] = socket
+                connections[address] = connection
                 true
             }
         }
         if (!tracked) {
             runCatching { socket.close() }
+            if (outbound && !closed) onError("This device already has a connection attempt, or the four-link limit was reached.")
             return
         }
+        onDevicesChanged()
         runCatching {
             readers.execute {
                 try {
@@ -99,7 +116,10 @@ internal class BluetoothBridge(
                         } finally {
                             timeout.cancel(false)
                         }
-                        StreamLink(peer, StreamLink.Radio.BLUETOOTH, socket, output).use { link ->
+                        if (closed || connection.cancelled) return@execute
+                        synchronized(lock) { connection.state = BluetoothLinkState.CONNECTED }
+                        onDevicesChanged()
+                        StreamLink(peer, socket, output).use { link ->
                             onConnected(link)
                             var probeTimer = timer.schedule({ link.close() }, 17, TimeUnit.SECONDS)
                             try {
@@ -117,15 +137,22 @@ internal class BluetoothBridge(
                         }
                     }
                 } catch (_: Exception) {
-                    if (outbound && !closed) onError("Paired link ended. Keep the bridge enabled on both phones and reconnect.")
+                    if (outbound && !closed && !connection.cancelled) {
+                        onError("Bluetooth connection ended. Keep OfflineLink active on both phones and reconnect.")
+                    }
                 } finally {
-                    synchronized(lock) { sockets.remove(address, socket) }
+                    remove(address, connection)
                 }
             }
         }.onFailure {
             runCatching { socket.close() }
-            synchronized(lock) { sockets.remove(address, socket) }
+            remove(address, connection)
         }
+    }
+
+    private fun remove(address: String, connection: Connection) {
+        synchronized(lock) { connections.remove(address, connection) }
+        onDevicesChanged()
     }
 
     private fun authenticate(input: DataInputStream, output: DataOutputStream): Peer {
@@ -176,14 +203,19 @@ internal class BluetoothBridge(
         synchronized(lock) {
             closed = true
             runCatching { server?.close() }
-            sockets.values.forEach { runCatching { it.close() } }
+            connections.values.forEach { runCatching { it.socket.close() } }
         }
         listener.shutdownNow()
         readers.shutdownNow()
         timer.shutdownNow()
     }
 
+    private class Connection(val socket: BluetoothSocket) {
+        var state = BluetoothLinkState.CONNECTING
+        @Volatile var cancelled = false
+    }
+
     private companion object {
-        val bridgeId: UUID = UUID.fromString("a263115f-e770-400e-af04-86aa61053eb6")
+        val serviceId: UUID = UUID.fromString("a263115f-e770-400e-af04-86aa61053eb6")
     }
 }

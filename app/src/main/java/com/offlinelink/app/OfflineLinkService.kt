@@ -49,9 +49,9 @@ class OfflineLinkService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (!model.state.value.scanning) {
-            model.startDiscovery()
-            if (!model.state.value.scanning) {
+        if (!model.state.value.bluetoothActive) {
+            model.startBluetooth()
+            if (!model.state.value.bluetoothActive) {
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -64,11 +64,11 @@ class OfflineLinkService : Service() {
             scope.launch {
                 model.state.collect { state ->
                     // Screen-off delivery needs the CPU only while the user has an active link.
-                    if (!state.scanning) {
+                    if (!state.bluetoothActive) {
                         stopSelf()
                         return@collect
                     }
-                    val keepAwake = state.directCount + state.bluetoothCount > 0
+                    val keepAwake = state.bluetoothCount > 0
                     if (keepAwake && !lock.isHeld) lock.acquire()
                     if (!keepAwake && lock.isHeld) lock.release()
                 }
@@ -80,7 +80,7 @@ class OfflineLinkService : Service() {
     override fun onDestroy() {
         scope.cancel()
         wakeLock?.let { if (it.isHeld) it.release() }
-        model.stopDiscovery()
+        model.stopBluetooth()
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
@@ -108,7 +108,7 @@ internal object OfflineNotifications {
         return Notification.Builder(context, links)
             .setSmallIcon(R.drawable.offlinelink_notification)
             .setContentTitle("OfflineLink is active")
-            .setContentText("Discovering or maintaining nearby connections")
+            .setContentText("Waiting for or maintaining Bluetooth connections")
             .setOngoing(true)
             .setContentIntent(openApp(context))
             .addAction(Notification.Action.Builder(null, "Stop", stop).build())

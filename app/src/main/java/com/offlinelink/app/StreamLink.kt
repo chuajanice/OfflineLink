@@ -11,12 +11,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 internal class StreamLink(
     val peer: Peer,
-    val radio: Radio,
     private val socket: Closeable,
     private val output: DataOutputStream
 ) : Closeable {
-    enum class Radio(val penalty: Int) { WIFI(0), BLUETOOTH(180) }
-
     private val closed = AtomicBoolean()
     private val writer = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
         ArrayBlockingQueue(32), ThreadPoolExecutor.AbortPolicy())

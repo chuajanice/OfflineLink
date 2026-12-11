@@ -12,12 +12,17 @@ android {
         applicationId = "com.offlinelink.app"
         minSdk = 31
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.2.1"
+        versionCode = 4
+        versionName = "0.3.0"
         manifestPlaceholders["appLabel"] = "OfflineLink"
     }
 
-    if (providers.gradleProperty("offlineLinkVoiceTest").isPresent) {
+    if (providers.gradleProperty("offlineLinkBluetoothTest").isPresent) {
+        buildTypes.getByName("debug") {
+            applicationIdSuffix = ".bluetoothtest"
+            manifestPlaceholders["appLabel"] = "OfflineLink Bluetooth"
+        }
+    } else if (providers.gradleProperty("offlineLinkVoiceTest").isPresent) {
         buildTypes.getByName("debug") {
             applicationIdSuffix = ".voicetest"
             manifestPlaceholders["appLabel"] = "OfflineLink Voice Test"

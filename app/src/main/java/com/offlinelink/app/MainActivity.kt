@@ -68,9 +68,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var model: OfflineLinkModel
     private var microphoneAllowed by mutableStateOf(false)
     private var notificationsAllowed by mutableStateOf(false)
-    private val nearbyPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        if (hasNearbyPermissions()) startCommunication()
-        else model.notice("Nearby discovery is paused. Allow Bluetooth and Wi-Fi access to continue.")
+    private val nearbyPermissions = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startCommunication()
+        else model.notice("Allow Nearby devices access to use Bluetooth.")
     }
     private val microphonePermissions = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         microphoneAllowed = granted
@@ -89,11 +89,11 @@ class MainActivity : ComponentActivity() {
             val state by model.state.collectAsState()
             OfflineLinkTheme {
                 LinkScreen(state, model, microphoneAllowed, notificationsAllowed,
-                    startDiscovery = {
-                        if (hasNearbyPermissions()) startCommunication()
-                        else nearbyPermissions.launch(model.permissions())
+                    startBluetooth = {
+                        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) startCommunication()
+                        else nearbyPermissions.launch(Manifest.permission.BLUETOOTH_CONNECT)
                     },
-                    stopDiscovery = { stopService(Intent(this, OfflineLinkService::class.java)) },
+                    stopBluetooth = { stopService(Intent(this, OfflineLinkService::class.java)) },
                     requestMic = { microphonePermissions.launch(Manifest.permission.RECORD_AUDIO) },
                     openBluetooth = { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) },
                     requestAlerts = {
@@ -125,9 +125,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun hasNearbyPermissions(): Boolean = model.permissions()
-        .filter { it != Manifest.permission.ACCESS_COARSE_LOCATION }
-        .all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+
 }
 
 private val palette = lightColorScheme(
@@ -150,7 +148,7 @@ private fun OfflineLinkTheme(content: @Composable () -> Unit) =
 @Composable
 private fun LinkScreen(
     state: LinkUi, model: OfflineLinkModel, microphoneAllowed: Boolean, notificationsAllowed: Boolean,
-    startDiscovery: () -> Unit, stopDiscovery: () -> Unit, requestMic: () -> Unit, requestAlerts: () -> Unit, openBluetooth: () -> Unit
+    startBluetooth: () -> Unit, stopBluetooth: () -> Unit, requestMic: () -> Unit, requestAlerts: () -> Unit, openBluetooth: () -> Unit
 ) {
     var showCalls by rememberSaveable { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
@@ -178,7 +176,7 @@ private fun LinkScreen(
                     profile == null -> Registration(model)
                     openContact != null -> Conversation(state, openContact, model, microphoneAllowed, requestMic)
                     showCalls -> CallHistory(state.calls) { showCalls = false }
-                    else -> Home(state, profile, model, notificationsAllowed, startDiscovery, stopDiscovery, requestAlerts, openBluetooth) {
+                    else -> Home(state, profile, model, notificationsAllowed, startBluetooth, stopBluetooth, requestAlerts, openBluetooth) {
                         showCalls = true
                     }
                 }
@@ -218,7 +216,7 @@ private fun Registration(model: OfflineLinkModel) {
 @Composable
 private fun Home(
     state: LinkUi, profile: Profile, model: OfflineLinkModel, notificationsAllowed: Boolean,
-    startDiscovery: () -> Unit, stopDiscovery: () -> Unit, requestAlerts: () -> Unit, openBluetooth: () -> Unit, showCalls: () -> Unit
+    startBluetooth: () -> Unit, stopBluetooth: () -> Unit, requestAlerts: () -> Unit, openBluetooth: () -> Unit, showCalls: () -> Unit
 ) {
     val requests = state.contacts.filter { it.relationship == Relationship.INCOMING || it.relationship == Relationship.OUTGOING }
     val friends = state.contacts.filter { it.relationship == Relationship.FRIEND }
@@ -233,26 +231,20 @@ private fun Home(
         item {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(when {
-                        state.hosting -> "Starting a group…"
-                        state.connecting != null -> "Connecting…"
-                        state.groupOwner -> "Hosting · ${state.directCount} direct links"
-                        state.directCount > 0 -> "Connected · ${state.directCount} direct link"
-                        state.directGroupActive -> "Reconnecting to group owner…"
-                        state.scanning -> "Discovering nearby phones"
-                        else -> "Discovery is off"
-                    }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    val connections = state.bluetoothCount
+                    val status = when {
+                        !state.bluetoothActive -> "Bluetooth connections are off"
+                        connections == 0 -> "Ready to connect"
+                        connections == 1 -> "1 Bluetooth connection"
+                        else -> "$connections Bluetooth connections"
+                    }
+                    Text(status, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     state.voiceStatus?.let { Text(it) }
-                    if (!state.scanning) {
-                        Text("Turn on Bluetooth and Wi-Fi to find nearby phones.")
-                        Button(onClick = startDiscovery) { Text("Start discovery") }
+                    if (state.bluetoothActive) {
+                        OutlinedButton(onClick = stopBluetooth) { Text("Stop Bluetooth") }
                     } else {
-                        if (state.directGroupActive || state.hosting || state.connecting != null) {
-                            Button(onClick = model::disconnect) { Text("Leave Wi-Fi group") }
-                        } else {
-                            Button(onClick = model::host) { Text("Host a group") }
-                        }
-                        OutlinedButton(onClick = stopDiscovery) { Text("Stop discovery") }
+                        Text("Start Bluetooth on both phones, then connect to a paired device.")
+                        Button(onClick = startBluetooth) { Text("Start Bluetooth") }
                     }
                 }
             }
@@ -270,24 +262,25 @@ private fun Home(
             TextButton(onClick = showCalls) { Text("Call history") }
             if (!notificationsAllowed) TextButton(onClick = requestAlerts) { Text("Enable message and voice alerts") }
         }
-        if (state.scanning) {
+        if (state.bluetoothActive) {
             item {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Paired Bluetooth bridge", style = MaterialTheme.typography.titleMedium)
-                        Text("Connect phones across Wi-Fi Direct groups.", style = MaterialTheme.typography.bodySmall)
-                    }
-                    Switch(checked = state.bluetoothEnabled, onCheckedChange = model::setBluetoothBridge)
+                SectionTitle("Paired devices")
+                if (state.pairedPhones.isEmpty()) {
+                    Text("Pair the two phones in Android settings, then return here.")
                 }
-                if (state.bluetoothEnabled) {
-                    Text("${state.bluetoothCount} paired Bluetooth links")
-                    TextButton(onClick = openBluetooth) { Text("Pair a phone in Android settings") }
-                }
+                TextButton(onClick = openBluetooth) { Text("Open Bluetooth settings") }
             }
-            if (state.bluetoothEnabled) {
-                items(state.pairedPhones, key = { "paired-${it.address}" }) { phone ->
-                    OutlinedButton(onClick = { model.connectPaired(phone.address) }) { Text("Connect to ${phone.name}") }
+            items(state.pairedPhones, key = { "paired-${it.address}" }) { phone ->
+                when (phone.state) {
+                    BluetoothLinkState.IDLE -> OutlinedButton(onClick = { model.connectPaired(phone.address) }) {
+                        Text("Connect to ${phone.name}")
+                    }
+                    BluetoothLinkState.CONNECTING -> OutlinedButton(onClick = { model.disconnectPaired(phone.address) }) {
+                        Text("Cancel connection to ${phone.name}")
+                    }
+                    BluetoothLinkState.CONNECTED -> OutlinedButton(onClick = { model.disconnectPaired(phone.address) }) {
+                        Text("Disconnect from ${phone.name}")
+                    }
                 }
             }
         }
@@ -311,30 +304,6 @@ private fun Home(
         items(friends, key = { "friend-${it.peer.id}" }) { contact ->
             PeerRow(contact.peer, routeLabel(state.reachable[contact.peer.id])) {
                 TextButton(onClick = { model.viewConversation(contact.peer.id) }) { Text("Open conversation") }
-            }
-        }
-        if (state.scanning) {
-            item { SectionTitle("Nearby devices") }
-            if (state.nearby.isEmpty()) {
-                item {
-                    Text(if (state.bluetoothOnly > 0) "Bluetooth detected nearby OfflineLink phones. Waiting for Wi-Fi Direct details."
-                        else "Ask the other person to start discovery on their phone.")
-                }
-            }
-            items(state.nearby, key = { "nearby-${it.peer.id}" }) { nearby ->
-                PeerRow(nearby.peer, when {
-                    nearby.peer.id in state.reachable -> routeLabel(state.reachable[nearby.peer.id])
-                    state.connecting == nearby.peer.id -> "Connecting"
-                    nearby.bluetoothSeen -> "Discovered via Bluetooth and Wi-Fi Direct"
-                    else -> "Discovered via Wi-Fi Direct"
-                }) {
-                    if (nearby.peer.id !in state.reachable) {
-                        OutlinedButton(
-                            onClick = { model.connect(nearby.peer.id) },
-                            enabled = !state.hosting && state.connecting == null && (!state.directGroupActive || state.groupOwner)
-                        ) { Text("Connect") }
-                    }
-                }
             }
         }
         val newPeers = state.reachable.values.filter { route ->
@@ -498,7 +467,7 @@ private fun TalkControl(peer: Peer, enabled: Boolean, talking: Boolean, model: O
 
 private fun routeLabel(reachable: Reachable?): String = when (val hops = reachable?.route?.hops) {
     null -> "Offline"
-    1 -> if (reachable.radio == StreamLink.Radio.BLUETOOTH) "Online · Bluetooth" else "Online · Wi-Fi Direct"
+    1 -> "Online · Bluetooth"
     else -> "Online · $hops hops"
 }
 

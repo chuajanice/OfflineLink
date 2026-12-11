@@ -5,7 +5,6 @@ import android.app.Application
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.BatteryManager
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -13,20 +12,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.UUID
 
-internal data class NearbyPeer(val peer: Peer, val bluetoothSeen: Boolean)
 internal data class LinkUi(
     val profile: Profile? = null,
-    val scanning: Boolean = false,
-    val nearby: List<NearbyPeer> = emptyList(),
-    val bluetoothOnly: Int = 0,
+    val bluetoothActive: Boolean = false,
     val reachable: Map<String, Reachable> = emptyMap(),
-    val directCount: Int = 0,
-    val connecting: String? = null,
-    val hosting: Boolean = false,
-    val groupOwner: Boolean = false,
-    val directGroupActive: Boolean = false,
     val relay: Boolean = false,
-    val bluetoothEnabled: Boolean = false,
     val pairedPhones: List<PairedPhone> = emptyList(),
     val bluetoothCount: Int = 0,
     val contacts: List<Contact> = emptyList(),
@@ -46,26 +36,11 @@ internal class OfflineLinkModel(private val application: Application) {
     private val battery = application.getSystemService(BatteryManager::class.java)
     private val mutable = MutableStateFlow(LinkUi(relay = settings.getBoolean("relay", false)))
     val state = mutable.asStateFlow()
-    private val seen = mutableMapOf<String, Long>()
-    private val candidates = mutableMapOf<String, Candidate>()
     private val pendingMessages = mutableMapOf<String, PendingMessage>()
     private val direct = mutableSetOf<StreamLink>()
-    private val discovery = Discovery(application, { prefix ->
-        if (state.value.scanning) seen[prefix] = SystemClock.elapsedRealtime()
-    }, ::notice)
-    private val wifi = WifiDirect(application, { peer, address ->
-        candidates[peer.id] = Candidate(peer, address, SystemClock.elapsedRealtime())
-        updateNearby()
-    }, ::onGroup, ::notice)
-    private var group: DirectGroup? = null
-    private var transport: DirectTransport? = null
-    private var transportGeneration = 0
-    private var bridge: BluetoothBridge? = null
-    private var bridgeGeneration = 0
+    private var bluetooth: BluetoothLinks? = null
+    private var bluetoothGeneration = 0
     private var mesh: Mesh? = null
-    private var expectedPeer: Peer? = null
-    private var connectionDeadline = 0L
-    private var lastDiscovery = 0L
     private var lastContactSync = 0L
     private var activityVisible = false
 
@@ -87,7 +62,7 @@ internal class OfflineLinkModel(private val application: Application) {
     private val tick = object : Runnable {
         override fun run() {
             refreshConnection()
-            handler.postDelayed(this, if (state.value.scanning || activityVisible) 1000 else 5000)
+            handler.postDelayed(this, if (state.value.bluetoothActive || activityVisible) 1000 else 5000)
         }
     }
 
@@ -118,46 +93,53 @@ internal class OfflineLinkModel(private val application: Application) {
         }
     }
 
-    fun permissions(): Array<String> = arrayOf(
-        Manifest.permission.BLUETOOTH_SCAN,
-        Manifest.permission.BLUETOOTH_ADVERTISE,
-        Manifest.permission.BLUETOOTH_CONNECT,
-        *(if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
-          else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
-    )
-
-    fun startDiscovery() {
+    fun startBluetooth() {
         val profile = state.value.profile ?: return
-        if (state.value.scanning) return
+        if (state.value.bluetoothActive) return
         try {
+            val generation = ++bluetoothGeneration
+            val transport = BluetoothLinks(application, profile,
+                onConnected = { link -> handler.post {
+                    if (bluetoothGeneration == generation) addLink(link) else link.close()
+                } },
+                onFrame = { link, frame -> handler.post { if (link in direct) mesh?.receive(link, frame) } },
+                onDisconnected = { link -> handler.post { removeLink(link) } },
+                onDevicesChanged = { handler.post {
+                    if (bluetoothGeneration == generation) refreshPairedPhones()
+                } },
+                onError = { message -> handler.post {
+                    if (bluetoothGeneration == generation) notice(message)
+                } },
+                onUnavailable = { message -> handler.post {
+                    if (bluetoothGeneration == generation) {
+                        stopBluetooth()
+                        notice(message)
+                    }
+                } })
+            bluetooth = transport
             mesh = Mesh(profile, { battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) }, ::onRoutes, ::onPayload)
                 .also { it.relay = state.value.relay }
-            mutable.value = mutable.value.copy(scanning = true, notice = "Looking for nearby OfflineLink phones.")
-            val bluetoothReady = discovery.start(profile.id)
-            val wifiReady = wifi.start(profile)
-            lastDiscovery = SystemClock.elapsedRealtime()
-            if (settings.getBoolean("bluetooth_bridge", false)) setBluetoothBridge(true)
-            if (!bluetoothReady && !wifiReady && bridge == null) stopDiscovery()
+            mutable.value = mutable.value.copy(bluetoothActive = true)
+            refreshPairedPhones()
+            transport.start()
         } catch (_: SecurityException) {
-            stopDiscovery()
-            notice("Allow nearby device access in Android Settings to discover peers.")
+            stopBluetooth()
+            notice("Allow Nearby devices access to connect over Bluetooth.")
         } catch (_: Exception) {
-            stopDiscovery()
-            notice("OfflineLink could not start the local network.")
+            stopBluetooth()
+            notice("OfflineLink could not start Bluetooth.")
         }
     }
 
-    fun stopDiscovery() {
+    fun stopBluetooth() {
         voice.stop()
-        disconnect()
-        closeBridge()
+        bluetoothGeneration++
+        bluetooth?.close()
+        bluetooth = null
+        direct.toList().forEach(::removeLink)
         failMessages()
-        discovery.stop()
-        wifi.stop()
         mesh = null
-        seen.clear()
-        candidates.clear()
-        mutable.value = mutable.value.copy(scanning = false, nearby = emptyList(), bluetoothOnly = 0)
+        mutable.value = mutable.value.copy(bluetoothActive = false, pairedPhones = emptyList())
     }
 
     fun setRelay(enabled: Boolean) {
@@ -166,104 +148,17 @@ internal class OfflineLinkModel(private val application: Application) {
         mesh?.relay = enabled
     }
 
-    fun setBluetoothBridge(enabled: Boolean) {
-        settings.edit().putBoolean("bluetooth_bridge", enabled).apply()
-        if (!enabled) {
-            closeBridge()
-            return
-        }
-        val profile = state.value.profile ?: return
-        if (!state.value.scanning || bridge != null) return
-        val generation = ++bridgeGeneration
-        bridge = BluetoothBridge(application, profile,
-            onConnected = { link -> handler.post {
-                if (bridgeGeneration == generation) addLink(link) else link.close()
-            } },
-            onFrame = ::postFrame,
-            onDisconnected = ::postDisconnect,
-            onError = { message -> handler.post { if (bridgeGeneration == generation) notice(message) } })
-            .also { it.start() }
-        mutable.value = mutable.value.copy(bluetoothEnabled = true)
-        refreshPairedPhones()
+    fun connectPaired(address: String) {
+        bluetooth?.connect(address)
     }
 
-    fun connectPaired(address: String) {
-        bridge?.connect(address)
+    fun disconnectPaired(address: String) {
+        bluetooth?.disconnect(address)
     }
 
     private fun refreshPairedPhones() {
-        val phones = runCatching { bridge?.pairedPhones().orEmpty() }.getOrDefault(emptyList())
+        val phones = runCatching { bluetooth?.pairedPhones().orEmpty() }.getOrDefault(emptyList())
         mutable.value = mutable.value.copy(pairedPhones = phones)
-    }
-
-    private fun closeBridge() {
-        bridgeGeneration++
-        bridge?.close()
-        bridge = null
-        direct.filter { it.radio == StreamLink.Radio.BLUETOOTH }.forEach(::removeLink)
-        mutable.value = mutable.value.copy(bluetoothEnabled = false, pairedPhones = emptyList())
-    }
-
-    fun host() {
-        if (!state.value.scanning || group != null || connectionDeadline != 0L) return
-        connectionDeadline = SystemClock.elapsedRealtime() + 45_000
-        mutable.value = mutable.value.copy(hosting = true, notice = "Starting a Wi-Fi Direct group.")
-        try {
-            wifi.host(::clearSelection)
-        } catch (_: SecurityException) {
-            clearSelection()
-            notice("Allow nearby device access first.")
-        }
-    }
-
-    fun connect(peerId: String) {
-        if (!state.value.scanning || group?.owner == false || connectionDeadline != 0L ||
-            direct.any { it.peer.id == peerId && it.radio == StreamLink.Radio.WIFI }) return
-        val candidate = candidates[peerId] ?: return notice("This device is no longer in discovery range.")
-        expectedPeer = candidate.peer
-        connectionDeadline = SystemClock.elapsedRealtime() + 45_000
-        mutable.value = mutable.value.copy(connecting = candidate.peer.id, notice = "Approve the Wi-Fi Direct invitation on the other phone.")
-        try {
-            wifi.connect(candidate, ::clearSelection)
-        } catch (_: SecurityException) {
-            clearSelection()
-            notice("Allow nearby device access first.")
-        }
-    }
-
-    fun disconnect() {
-        closeTransport()
-        clearSelection()
-        runCatching { wifi.disconnect() }
-    }
-
-    private fun onGroup(value: DirectGroup?) {
-        if (!state.value.scanning || group == value) return
-        closeTransport()
-        if (value == null) {
-            clearSelection()
-            notice("The Wi-Fi Direct group disconnected. Select a device to reconnect.")
-            return
-        }
-        val profile = state.value.profile ?: return
-        group = value
-        mutable.value = mutable.value.copy(directGroupActive = true, groupOwner = value.owner, hosting = false)
-        val pin = expectedPeer?.id
-        if (value.owner && expectedPeer == null) clearSelection()
-        else connectionDeadline = SystemClock.elapsedRealtime() + 45_000
-        val generation = transportGeneration
-        val active = DirectTransport(value, profile, pin,
-            onConnected = { link -> handler.post {
-                if (transportGeneration == generation && transport != null) {
-                    addLink(link)
-                    if (expectedPeer?.id == link.peer.id || !value.owner) clearSelection()
-                } else link.close()
-            } },
-            onFrame = ::postFrame,
-            onDisconnected = ::postDisconnect,
-            onError = { message -> handler.post { if (transportGeneration == generation) notice(message) } })
-        transport = active
-        active.start()
     }
 
     private fun addLink(link: StreamLink) {
@@ -272,28 +167,15 @@ internal class OfflineLinkModel(private val application: Application) {
             return
         }
         direct.add(link)
-        updateLinkCounts()
-        notice("${if (link.radio == StreamLink.Radio.WIFI) "Wi-Fi Direct" else "Bluetooth"} connected to ${link.peer.name}.")
-    }
-
-    private fun postFrame(link: StreamLink, frame: MeshFrame) {
-        handler.post { if (link in direct) mesh?.receive(link, frame) }
-    }
-
-    private fun postDisconnect(link: StreamLink) {
-        handler.post { removeLink(link) }
+        mutable.value = mutable.value.copy(bluetoothCount = direct.size)
+        notice("Bluetooth connected to ${link.peer.name}.")
     }
 
     private fun removeLink(link: StreamLink) {
         if (direct.remove(link)) {
             mesh?.leave(link)
-            updateLinkCounts()
+            mutable.value = mutable.value.copy(bluetoothCount = direct.size)
         }
-    }
-
-    private fun updateLinkCounts() {
-        val bluetooth = direct.count { it.radio == StreamLink.Radio.BLUETOOTH }
-        mutable.value = mutable.value.copy(directCount = direct.size - bluetooth, bluetoothCount = bluetooth)
     }
 
     private fun onRoutes(reachable: Map<String, Reachable>) {
@@ -416,15 +298,6 @@ internal class OfflineLinkModel(private val application: Application) {
         Protocol.write(this, packet)
     }) == true
 
-    private fun closeTransport() {
-        group = null
-        transportGeneration++
-        transport?.close()
-        transport = null
-        direct.filter { it.radio == StreamLink.Radio.WIFI }.forEach(::removeLink)
-        mutable.value = mutable.value.copy(directGroupActive = false, groupOwner = false)
-    }
-
     private fun failMessages() {
         useStore {
             pendingMessages.forEach { (id, pending) -> store.setDelivery(pending.peerId, id, Delivery.FAILED) }
@@ -433,35 +306,13 @@ internal class OfflineLinkModel(private val application: Application) {
         pendingMessages.clear()
     }
 
-    private fun clearSelection() {
-        expectedPeer = null
-        connectionDeadline = 0
-        mutable.value = mutable.value.copy(connecting = null, hosting = false)
-    }
-
     private fun refreshConnection() {
         val now = SystemClock.elapsedRealtime()
-        if (connectionDeadline != 0L && now >= connectionDeadline) {
-            if (group?.owner == true) clearSelection() else disconnect()
-            notice("Connection timed out. Select the device to try again.")
-        }
         mesh?.tick()
         voice.tick()
-        if (state.value.scanning) {
-            if (connectionDeadline == 0L && (group == null || (group?.owner == true && state.value.directCount == 0)) && now - lastDiscovery >= 18_000) {
-                lastDiscovery = now
-                try {
-                    wifi.discover()
-                } catch (_: SecurityException) {
-                    stopDiscovery()
-                    notice("Nearby permissions changed. Allow access and restart discovery.")
-                }
-            }
-            if (now - lastContactSync >= 7500) {
-                lastContactSync = now
-                state.value.reachable.keys.forEach(::syncContact)
-            }
-            updateNearby()
+        if (state.value.bluetoothActive && now - lastContactSync >= 7500) {
+            lastContactSync = now
+            state.value.reachable.keys.forEach(::syncContact)
         }
         retryMessages(now)
         mutable.value = mutable.value.copy(now = System.currentTimeMillis())
@@ -482,16 +333,6 @@ internal class OfflineLinkModel(private val application: Application) {
             }
         }
         if (changed) useStore(::refreshMessages)
-    }
-
-    private fun updateNearby() {
-        val now = SystemClock.elapsedRealtime()
-        seen.values.removeAll { now - it > 30_000 }
-        candidates.values.removeAll { now - it.seenAt > 48_000 }
-        val nearby = candidates.values.map { NearbyPeer(it.peer, it.peer.id.take(16) in seen) }
-            .sortedWith(compareByDescending<NearbyPeer> { it.bluetoothSeen }.thenBy { it.peer.name })
-        val matched = candidates.keys.map { it.take(16) }.toSet()
-        mutable.value = mutable.value.copy(nearby = nearby, bluetoothOnly = seen.keys.count { it !in matched })
     }
 
     private fun refreshContacts() {
