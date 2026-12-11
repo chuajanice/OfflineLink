@@ -12,7 +12,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-internal class LocalStore(context: Context) : SQLiteOpenHelper(context, "offlinelink.db", null, 2) {
+internal class LocalStore(context: Context) : SQLiteOpenHelper(context, "offlinelink.db", null, 3) {
     override fun onConfigure(db: SQLiteDatabase) {
         db.setForeignKeyConstraintsEnabled(true)
     }
@@ -35,11 +35,36 @@ internal class LocalStore(context: Context) : SQLiteOpenHelper(context, "offline
         db.execSQL("CREATE TABLE contact_outbox (peer_id TEXT NOT NULL REFERENCES peers(id), id TEXT PRIMARY KEY, kind TEXT NOT NULL)")
         db.execSQL("CREATE TABLE contact_receipts (peer_id TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(peer_id, id))")
         createCalls(db)
+        createFriendDevices(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        check(oldVersion == 1 && newVersion == 2)
-        createCalls(db)
+        check(oldVersion in 1..2 && newVersion == 3)
+        if (oldVersion == 1) createCalls(db)
+        createFriendDevices(db)
+    }
+
+    private fun createFriendDevices(db: SQLiteDatabase) {
+        db.execSQL("""
+            CREATE TABLE friend_devices (
+                address TEXT PRIMARY KEY NOT NULL,
+                peer_id TEXT UNIQUE NOT NULL REFERENCES peers(id)
+            )
+        """.trimIndent())
+    }
+
+    fun rememberFriendDevice(address: String, peerId: String) {
+        writableDatabase.insertWithOnConflict("friend_devices", null, ContentValues().apply {
+            put("address", address)
+            put("peer_id", peerId)
+        }, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun friendDevices(): Map<String, String> = readableDatabase.rawQuery(
+        "SELECT address, peer_id FROM friend_devices JOIN peers ON peers.id=friend_devices.peer_id WHERE relationship='FRIEND'",
+        null
+    ).use {
+        buildMap { while (it.moveToNext()) put(it.getString(0), it.getString(1)) }
     }
 
     private fun createCalls(db: SQLiteDatabase) {

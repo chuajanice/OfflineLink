@@ -14,7 +14,11 @@ import java.util.UUID
 
 internal data class LinkUi(
     val profile: Profile? = null,
+    val automaticBluetooth: Boolean = true,
+    val backgroundRunning: Boolean = false,
+    val radioOn: Boolean = false,
     val bluetoothActive: Boolean = false,
+    val hasPairedFriends: Boolean = false,
     val reachable: Map<String, Reachable> = emptyMap(),
     val relay: Boolean = false,
     val pairedPhones: List<PairedPhone> = emptyList(),
@@ -34,15 +38,25 @@ internal class OfflineLinkModel(private val application: Application) {
     private val store = LocalStore(application)
     private val settings = application.getSharedPreferences("connections", Context.MODE_PRIVATE)
     private val battery = application.getSystemService(BatteryManager::class.java)
-    private val mutable = MutableStateFlow(LinkUi(relay = settings.getBoolean("relay", false)))
+    private val mutable = MutableStateFlow(LinkUi(
+        automaticBluetooth = settings.getBoolean(automaticKey, true),
+        relay = settings.getBoolean("relay", false)
+    ))
     val state = mutable.asStateFlow()
     private val pendingMessages = mutableMapOf<String, PendingMessage>()
-    private val direct = mutableSetOf<StreamLink>()
+    private val direct = mutableMapOf<StreamLink, String>()
+    private val reconnect = FriendReconnect()
+    @Volatile private var friendDevices = emptyMap<String, String>()
+    @Volatile private var pausedDevices = emptySet<String>()
+    @Volatile private var devicesVisible = false
+    private var listeningSince = 0L
+    private var nextTransportStart = 0L
+    private var nextAutoCheck = 0L
     private var bluetooth: BluetoothLinks? = null
     private var bluetoothGeneration = 0
     private var mesh: Mesh? = null
     private var lastContactSync = 0L
-    private var activityVisible = false
+    @Volatile private var activityVisible = false
 
     private val voice = Voice(handler,
         send = { id, frame -> mesh?.send(id, frame.encode(), frame.kind == VoiceKind.AUDIO) == true },
@@ -81,6 +95,34 @@ internal class OfflineLinkModel(private val application: Application) {
         else refreshPairedPhones()
     }
 
+    fun setDevicesVisible(visible: Boolean) {
+        devicesVisible = visible
+    }
+
+    fun setAutomaticBluetooth(enabled: Boolean) {
+        settings.edit().putBoolean(automaticKey, enabled).apply()
+        mutable.value = mutable.value.copy(automaticBluetooth = enabled)
+    }
+
+    fun setBackgroundRunning(running: Boolean) {
+        mutable.value = mutable.value.copy(backgroundRunning = running)
+        if (running) startBluetooth() else stopBluetooth()
+    }
+
+    fun setRadioOn(enabled: Boolean) {
+        if (enabled == state.value.radioOn) return
+        mutable.value = mutable.value.copy(radioOn = enabled)
+        nextTransportStart = 0
+        if (!enabled) stopBluetooth()
+        else if (state.value.backgroundRunning) startBluetooth()
+    }
+
+    private fun incomingPolicy(address: String): IncomingBluetoothPeer? {
+        if (address in pausedDevices) return null
+        val friend = friendDevices[address]
+        return if (friend != null || (activityVisible && devicesVisible)) IncomingBluetoothPeer(friend) else null
+    }
+
     fun register(rawName: String) {
         val name = rawName.trim()
         if (state.value.profile != null) return
@@ -93,15 +135,17 @@ internal class OfflineLinkModel(private val application: Application) {
         }
     }
 
-    fun startBluetooth() {
+    private fun startBluetooth() {
         val profile = state.value.profile ?: return
-        if (state.value.bluetoothActive) return
+        if (state.value.bluetoothActive || !state.value.radioOn || !state.value.backgroundRunning) return
+        nextTransportStart = SystemClock.elapsedRealtime() + 8000
         try {
             val generation = ++bluetoothGeneration
             val transport = BluetoothLinks(application, profile,
-                onConnected = { link -> handler.post {
-                    if (bluetoothGeneration == generation) addLink(link) else link.close()
+                onConnected = { link, address -> handler.post {
+                    if (bluetoothGeneration == generation) addLink(link, address) else link.close()
                 } },
+                incomingPolicy = ::incomingPolicy,
                 onFrame = { link, frame -> handler.post { if (link in direct) mesh?.receive(link, frame) } },
                 onDisconnected = { link -> handler.post { removeLink(link) } },
                 onDevicesChanged = { handler.post {
@@ -119,6 +163,8 @@ internal class OfflineLinkModel(private val application: Application) {
             bluetooth = transport
             mesh = Mesh(profile, { battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) }, ::onRoutes, ::onPayload)
                 .also { it.relay = state.value.relay }
+            listeningSince = SystemClock.elapsedRealtime()
+            nextAutoCheck = 0
             mutable.value = mutable.value.copy(bluetoothActive = true)
             refreshPairedPhones()
             transport.start()
@@ -131,15 +177,17 @@ internal class OfflineLinkModel(private val application: Application) {
         }
     }
 
-    fun stopBluetooth() {
+    private fun stopBluetooth() {
         voice.stop()
         bluetoothGeneration++
         bluetooth?.close()
         bluetooth = null
-        direct.toList().forEach(::removeLink)
+        direct.keys.toList().forEach(::removeLink)
+        reconnect.clear()
+        pausedDevices = emptySet()
         failMessages()
         mesh = null
-        mutable.value = mutable.value.copy(bluetoothActive = false, pairedPhones = emptyList())
+        mutable.value = mutable.value.copy(bluetoothActive = false, pairedPhones = emptyList(), hasPairedFriends = false)
     }
 
     fun setRelay(enabled: Boolean) {
@@ -149,30 +197,42 @@ internal class OfflineLinkModel(private val application: Application) {
     }
 
     fun connectPaired(address: String) {
-        bluetooth?.connect(address)
+        pausedDevices = pausedDevices - address
+        bluetooth?.connect(address, friendDevices[address])
     }
 
     fun disconnectPaired(address: String) {
+        pausedDevices = pausedDevices + address
         bluetooth?.disconnect(address)
+        updatePairedFriends()
     }
 
     private fun refreshPairedPhones() {
         val phones = runCatching { bluetooth?.pairedPhones().orEmpty() }.getOrDefault(emptyList())
         mutable.value = mutable.value.copy(pairedPhones = phones)
+        updatePairedFriends()
     }
 
-    private fun addLink(link: StreamLink) {
+    private fun updatePairedFriends() {
+        val active = state.value.pairedPhones.any { it.address in friendDevices && it.address !in pausedDevices }
+        mutable.value = mutable.value.copy(hasPairedFriends = active)
+    }
+
+    private fun addLink(link: StreamLink, address: String) {
         if (mesh?.join(link) != true) {
             link.close()
             return
         }
-        direct.add(link)
+        direct[link] = address
+        reconnect.connected(address)
+        pausedDevices = pausedDevices - address
+        useStore(::refreshContacts)
         mutable.value = mutable.value.copy(bluetoothCount = direct.size)
         notice("Bluetooth connected to ${link.peer.name}.")
     }
 
     private fun removeLink(link: StreamLink) {
-        if (direct.remove(link)) {
+        if (direct.remove(link) != null) {
             mesh?.leave(link)
             mutable.value = mutable.value.copy(bluetoothCount = direct.size)
         }
@@ -274,7 +334,9 @@ internal class OfflineLinkModel(private val application: Application) {
                     send(peer.id, Packet(Kind.RECEIVED, packet.reference))
                     val inserted = store.saveMessage(Message(packet.reference, peer.id, false, packet.body, System.currentTimeMillis(), Delivery.DELIVERED))
                     send(peer.id, Packet(Kind.DELIVERED, packet.reference))
-                    if (inserted && !activityVisible) OfflineNotifications.event(application, 11, "New message from ${peer.name}")
+                    if (inserted && state.value.radioOn && state.value.bluetoothActive) {
+                        OfflineNotifications.message(application, peer)
+                    }
                     refreshContacts()
                     refreshMessages()
                 }
@@ -308,6 +370,18 @@ internal class OfflineLinkModel(private val application: Application) {
 
     private fun refreshConnection() {
         val now = SystemClock.elapsedRealtime()
+        if (state.value.backgroundRunning && state.value.radioOn && !state.value.bluetoothActive &&
+            now >= nextTransportStart) startBluetooth()
+        if (state.value.bluetoothActive && now >= nextAutoCheck) {
+            nextAutoCheck = now + 3500
+            refreshPairedPhones()
+            val snapshot = state.value
+            val local = snapshot.profile
+            if (local != null) reconnect.next(local.id, listeningSince, now, snapshot.pairedPhones,
+                friendDevices, snapshot.reachable.keys, pausedDevices)?.let { phone ->
+                bluetooth?.connect(phone.address, friendDevices[phone.address], quiet = true)
+            }
+        }
         mesh?.tick()
         voice.tick()
         if (state.value.bluetoothActive && now - lastContactSync >= 7500) {
@@ -336,7 +410,17 @@ internal class OfflineLinkModel(private val application: Application) {
     }
 
     private fun refreshContacts() {
-        mutable.value = mutable.value.copy(contacts = store.contacts())
+        val contacts = store.contacts()
+        val accepted = contacts.filter { it.relationship == Relationship.FRIEND }.mapTo(mutableSetOf()) { it.peer.id }
+        val existing = store.friendDevices()
+        for ((link, address) in direct) {
+            if (link.peer.id in accepted && existing[address] != link.peer.id) {
+                store.rememberFriendDevice(address, link.peer.id)
+            }
+        }
+        friendDevices = store.friendDevices()
+        mutable.value = mutable.value.copy(contacts = contacts)
+        updatePairedFriends()
     }
 
     private fun refreshMessages() {
@@ -353,6 +437,10 @@ internal class OfflineLinkModel(private val application: Application) {
     } catch (_: Exception) {
         notice("OfflineLink could not access its local data. Restart the app and try again.")
         false
+    }
+
+    internal companion object {
+        const val automaticKey = "automatic_bluetooth"
     }
 
     private data class PendingMessage(val peerId: String, val packet: Packet, val deadline: Long, var nextAttempt: Long)

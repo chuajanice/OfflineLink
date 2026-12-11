@@ -18,12 +18,14 @@ import java.util.concurrent.TimeUnit
 internal enum class BluetoothLinkState { IDLE, CONNECTING, CONNECTED }
 
 internal data class PairedPhone(val address: String, val name: String, val state: BluetoothLinkState)
+internal data class IncomingBluetoothPeer(val fingerprint: String?)
 
 @SuppressLint("MissingPermission")
 internal class BluetoothLinks(
     context: Context,
     private val profile: Profile,
-    private val onConnected: (StreamLink) -> Unit,
+    private val onConnected: (StreamLink, String) -> Unit,
+    private val incomingPolicy: (String) -> IncomingBluetoothPeer?,
     private val onFrame: (StreamLink, MeshFrame) -> Unit,
     private val onDisconnected: (StreamLink) -> Unit,
     private val onDevicesChanged: () -> Unit,
@@ -60,7 +62,9 @@ internal class BluetoothLinks(
                     }
                     while (!closed) {
                         val socket = active.accept()
-                        open(socket, outbound = false)
+                        val policy = incomingPolicy(socket.remoteDevice.address)
+                        if (policy == null) runCatching { socket.close() }
+                        else open(socket, outbound = false, expectedPeer = policy.fingerprint, quiet = true)
                     }
                 }
             } catch (_: Exception) {
@@ -69,13 +73,15 @@ internal class BluetoothLinks(
         }
     }
 
-    fun connect(address: String) {
+    fun connect(address: String, expectedPeer: String? = null, quiet: Boolean = false) {
         try {
-            val device = adapter?.bondedDevices?.firstOrNull { it.address == address }
-                ?: return onError("Pair this phone in Android Bluetooth settings first.")
-            open(device.createRfcommSocketToServiceRecord(serviceId), outbound = true)
+            val device = adapter?.bondedDevices?.firstOrNull { it.address == address } ?: run {
+                if (!quiet) onError("Pair this phone in Android Bluetooth settings first.")
+                return
+            }
+            open(device.createRfcommSocketToServiceRecord(serviceId), outbound = true, expectedPeer, quiet)
         } catch (_: Exception) {
-            onError("Could not start the paired Bluetooth link.")
+            if (!quiet) onError("Could not start the paired Bluetooth link.")
         }
     }
 
@@ -84,19 +90,32 @@ internal class BluetoothLinks(
         runCatching { connection?.socket?.close() }
     }
 
-    private fun open(socket: BluetoothSocket, outbound: Boolean) {
+    private fun open(socket: BluetoothSocket, outbound: Boolean, expectedPeer: String?, quiet: Boolean) {
         val address = socket.remoteDevice.address
-        val connection = Connection(socket)
+        val connection = Connection(socket, outbound)
+        var displaced: Connection? = null
         val tracked = synchronized(lock) {
-            if (closed || connections.size >= 4 || address in connections) false
-            else {
-                connections[address] = connection
-                true
+            val existing = connections[address]
+            when {
+                closed -> false
+                existing == null && connections.size < 4 -> {
+                    connections[address] = connection
+                    true
+                }
+                existing?.outbound == true && existing.state == BluetoothLinkState.CONNECTING &&
+                    !outbound && expectedPeer != null && preferIncoming(profile.id, expectedPeer) -> {
+                    existing.cancelled = true
+                    displaced = existing
+                    connections[address] = connection
+                    true
+                }
+                else -> false
             }
         }
+        runCatching { displaced?.socket?.close() }
         if (!tracked) {
             runCatching { socket.close() }
-            if (outbound && !closed) onError("This device already has a connection attempt, or the four-link limit was reached.")
+            if (outbound && !quiet && !closed) onError("This device already has a connection attempt, or the four-link limit was reached.")
             return
         }
         onDevicesChanged()
@@ -112,7 +131,7 @@ internal class BluetoothLinks(
                             if (outbound) socket.connect()
                             input = DataInputStream(socket.inputStream.buffered())
                             output = DataOutputStream(socket.outputStream.buffered())
-                            peer = authenticate(input, output)
+                            peer = authenticate(input, output, expectedPeer)
                         } finally {
                             timeout.cancel(false)
                         }
@@ -120,7 +139,7 @@ internal class BluetoothLinks(
                         synchronized(lock) { connection.state = BluetoothLinkState.CONNECTED }
                         onDevicesChanged()
                         StreamLink(peer, socket, output).use { link ->
-                            onConnected(link)
+                            onConnected(link, address)
                             var probeTimer = timer.schedule({ link.close() }, 17, TimeUnit.SECONDS)
                             try {
                                 link.receive(input) { source, frame ->
@@ -137,7 +156,7 @@ internal class BluetoothLinks(
                         }
                     }
                 } catch (_: Exception) {
-                    if (outbound && !closed && !connection.cancelled) {
+                    if (outbound && !quiet && !closed && !connection.cancelled) {
                         onError("Bluetooth connection ended. Keep OfflineLink active on both phones and reconnect.")
                     }
                 } finally {
@@ -155,7 +174,7 @@ internal class BluetoothLinks(
         onDevicesChanged()
     }
 
-    private fun authenticate(input: DataInputStream, output: DataOutputStream): Peer {
+    private fun authenticate(input: DataInputStream, output: DataOutputStream, expectedPeer: String?): Peer {
         val identity = Identity.signingIdentity()
         val nonce = ByteArray(32).also(SecureRandom()::nextBytes)
         val name = profile.name
@@ -174,7 +193,7 @@ internal class BluetoothLinks(
         val remoteCert = CertificateFactory.getInstance("X.509")
             .generateCertificate(input.readField(1800).inputStream()) as X509Certificate
         val remoteId = Identity.fingerprint(remoteCert)
-        require(remoteId != profile.id)
+        require(remoteId != profile.id && (expectedPeer == null || remoteId == expectedPeer))
         val signed = Identity.sign(identity.first, transcript(profile.id, name, nonce, remoteId, remoteNonce))
         output.writeShort(signed.size)
         output.write(signed)
@@ -210,7 +229,7 @@ internal class BluetoothLinks(
         timer.shutdownNow()
     }
 
-    private class Connection(val socket: BluetoothSocket) {
+    private class Connection(val socket: BluetoothSocket, val outbound: Boolean) {
         var state = BluetoothLinkState.CONNECTING
         @Volatile var cancelled = false
     }

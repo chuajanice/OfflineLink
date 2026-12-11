@@ -1,6 +1,7 @@
 package com.offlinelink.app
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -17,32 +18,32 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -69,7 +70,7 @@ class MainActivity : ComponentActivity() {
     private var microphoneAllowed by mutableStateOf(false)
     private var notificationsAllowed by mutableStateOf(false)
     private val nearbyPermissions = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startCommunication()
+        if (granted) enableCommunication()
         else model.notice("Allow Nearby devices access to use Bluetooth.")
     }
     private val microphonePermissions = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -87,20 +88,45 @@ class MainActivity : ComponentActivity() {
         model = (application as OfflineLinkApp).model
         setContent {
             val state by model.state.collectAsState()
+            LaunchedEffect(state.profile?.id) { resumeCommunication() }
             OfflineLinkTheme {
                 LinkScreen(state, model, microphoneAllowed, notificationsAllowed,
                     startBluetooth = {
-                        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) startCommunication()
+                        if (canUseBluetooth()) enableCommunication()
                         else nearbyPermissions.launch(Manifest.permission.BLUETOOTH_CONNECT)
                     },
-                    stopBluetooth = { stopService(Intent(this, OfflineLinkService::class.java)) },
+                    stopBluetooth = {
+                        model.setAutomaticBluetooth(false)
+                        stopService(Intent(this, OfflineLinkService::class.java))
+                    },
                     requestMic = { microphonePermissions.launch(Manifest.permission.RECORD_AUDIO) },
                     openBluetooth = { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) },
                     requestAlerts = {
-                        if (Build.VERSION.SDK_INT >= 33) notificationPermissions.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        if (Build.VERSION.SDK_INT >= 33 &&
+                            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                            notificationPermissions.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            OfflineNotifications.createChannels(this)
+                            startActivity(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                                .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                                .putExtra(Settings.EXTRA_CHANNEL_ID, OfflineNotifications.messages))
+                        }
                     }
                 )
             }
+        }
+        openNotification(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        openNotification(intent)
+    }
+
+    private fun openNotification(intent: Intent) {
+        intent.getStringExtra(OfflineNotifications.openPeer)?.let { id ->
+            if (model.state.value.contacts.any { it.peer.id == id }) model.viewConversation(id)
+            intent.removeExtra(OfflineNotifications.openPeer)
         }
     }
 
@@ -108,8 +134,9 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         model.setActivityVisible(true)
         microphoneAllowed = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        notificationsAllowed = Build.VERSION.SDK_INT < 33 ||
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        notificationsAllowed = getSystemService(NotificationManager::class.java).areNotificationsEnabled()
+        model.setRadioOn(bluetoothRadioOn())
+        resumeCommunication()
     }
 
     override fun onPause() {
@@ -117,7 +144,14 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
-    private fun startCommunication() {
+    private fun enableCommunication() {
+        model.setAutomaticBluetooth(true)
+        resumeCommunication()
+    }
+
+    private fun resumeCommunication() {
+        val state = model.state.value
+        if (state.profile == null || !state.automaticBluetooth || state.backgroundRunning || !canUseBluetooth()) return
         try {
             ContextCompat.startForegroundService(this, Intent(this, OfflineLinkService::class.java))
         } catch (_: Exception) {
@@ -150,7 +184,19 @@ private fun LinkScreen(
     state: LinkUi, model: OfflineLinkModel, microphoneAllowed: Boolean, notificationsAllowed: Boolean,
     startBluetooth: () -> Unit, stopBluetooth: () -> Unit, requestMic: () -> Unit, requestAlerts: () -> Unit, openBluetooth: () -> Unit
 ) {
+    var tab by rememberSaveable { mutableStateOf(AppTab.HOME) }
     var showCalls by rememberSaveable { mutableStateOf(false) }
+    val canPair = state.profile != null && tab == AppTab.DEVICES && state.openPeerId == null && !showCalls
+    DisposableEffect(model, canPair) {
+        model.setDevicesVisible(canPair)
+        onDispose { model.setDevicesVisible(false) }
+    }
+    LaunchedEffect(state.openPeerId) {
+        if (state.openPeerId != null) {
+            tab = AppTab.CHATS
+            showCalls = false
+        }
+    }
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(state.notice) {
         state.notice?.let {
@@ -158,12 +204,26 @@ private fun LinkScreen(
             model.notice(null)
         }
     }
-    BackHandler(enabled = state.openPeerId != null || showCalls) {
-        if (showCalls) showCalls = false else model.viewConversation(null)
+    BackHandler(enabled = state.openPeerId != null || showCalls || tab != AppTab.HOME) {
+        when {
+            state.openPeerId != null -> model.viewConversation(null)
+            showCalls -> showCalls = false
+            else -> tab = AppTab.HOME
+        }
     }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
-        snackbarHost = { SnackbarHost(snackbar) }
+        snackbarHost = { SnackbarHost(snackbar) },
+        bottomBar = {
+            if (state.profile != null && state.openPeerId == null && !showCalls) {
+                NavigationBar {
+                    AppTab.entries.forEach { destination ->
+                        NavigationBarItem(selected = tab == destination, onClick = { tab = destination },
+                            icon = { AppIcon(destination.icon) }, label = { Text(destination.label) })
+                    }
+                }
+            }
+        }
     ) { padding ->
         Column(
             Modifier.fillMaxSize().padding(padding).imePadding().padding(horizontal = 20.dp),
@@ -176,8 +236,12 @@ private fun LinkScreen(
                     profile == null -> Registration(model)
                     openContact != null -> Conversation(state, openContact, model, microphoneAllowed, requestMic)
                     showCalls -> CallHistory(state.calls) { showCalls = false }
-                    else -> Home(state, profile, model, notificationsAllowed, startBluetooth, stopBluetooth, requestAlerts, openBluetooth) {
-                        showCalls = true
+                    else -> when (tab) {
+                        AppTab.HOME -> HomeScreen(state, profile, notificationsAllowed, startBluetooth, stopBluetooth,
+                            openBluetooth, requestAlerts, { tab = AppTab.DEVICES }, { tab = AppTab.GUIDE })
+                        AppTab.CHATS -> ChatsScreen(state, model, { tab = AppTab.DEVICES }) { showCalls = true }
+                        AppTab.DEVICES -> DevicesScreen(state, model, startBluetooth, openBluetooth)
+                        AppTab.GUIDE -> GuideScreen { tab = AppTab.DEVICES }
                     }
                 }
             }
@@ -214,130 +278,13 @@ private fun Registration(model: OfflineLinkModel) {
 }
 
 @Composable
-private fun Home(
-    state: LinkUi, profile: Profile, model: OfflineLinkModel, notificationsAllowed: Boolean,
-    startBluetooth: () -> Unit, stopBluetooth: () -> Unit, requestAlerts: () -> Unit, openBluetooth: () -> Unit, showCalls: () -> Unit
-) {
-    val requests = state.contacts.filter { it.relationship == Relationship.INCOMING || it.relationship == Relationship.OUTGOING }
-    val friends = state.contacts.filter { it.relationship == Relationship.FRIEND }
-    val pastContacts = state.contacts.filter { it.lastActivity > 0 && it.relationship != Relationship.FRIEND }
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxSize()) {
-        item {
-            Column(Modifier.padding(top = 18.dp, bottom = 4.dp)) {
-                Text("OfflineLink", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
-                Text("${profile.name} · ${profile.id.take(16)}", style = MaterialTheme.typography.bodyMedium)
-            }
-        }
-        item {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
-                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val connections = state.bluetoothCount
-                    val status = when {
-                        !state.bluetoothActive -> "Bluetooth connections are off"
-                        connections == 0 -> "Ready to connect"
-                        connections == 1 -> "1 Bluetooth connection"
-                        else -> "$connections Bluetooth connections"
-                    }
-                    Text(status, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    state.voiceStatus?.let { Text(it) }
-                    if (state.bluetoothActive) {
-                        OutlinedButton(onClick = stopBluetooth) { Text("Stop Bluetooth") }
-                    } else {
-                        Text("Start Bluetooth on both phones, then connect to a paired device.")
-                        Button(onClick = startBluetooth) { Text("Start Bluetooth") }
-                    }
-                }
-            }
-        }
-        item {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Column(Modifier.weight(1f)) {
-                    Text("Relay for nearby phones", style = MaterialTheme.typography.titleMedium)
-                    Text("Forward encrypted traffic while offline communication is active.",
-                        style = MaterialTheme.typography.bodySmall)
-                }
-                Switch(checked = state.relay, onCheckedChange = model::setRelay)
-            }
-            TextButton(onClick = showCalls) { Text("Call history") }
-            if (!notificationsAllowed) TextButton(onClick = requestAlerts) { Text("Enable message and voice alerts") }
-        }
-        if (state.bluetoothActive) {
-            item {
-                SectionTitle("Paired devices")
-                if (state.pairedPhones.isEmpty()) {
-                    Text("Pair the two phones in Android settings, then return here.")
-                }
-                TextButton(onClick = openBluetooth) { Text("Open Bluetooth settings") }
-            }
-            items(state.pairedPhones, key = { "paired-${it.address}" }) { phone ->
-                when (phone.state) {
-                    BluetoothLinkState.IDLE -> OutlinedButton(onClick = { model.connectPaired(phone.address) }) {
-                        Text("Connect to ${phone.name}")
-                    }
-                    BluetoothLinkState.CONNECTING -> OutlinedButton(onClick = { model.disconnectPaired(phone.address) }) {
-                        Text("Cancel connection to ${phone.name}")
-                    }
-                    BluetoothLinkState.CONNECTED -> OutlinedButton(onClick = { model.disconnectPaired(phone.address) }) {
-                        Text("Disconnect from ${phone.name}")
-                    }
-                }
-            }
-        }
-        if (requests.isNotEmpty()) {
-            item { SectionTitle("Friend requests") }
-            items(requests, key = { "request-${it.peer.id}" }) { contact ->
-                PeerRow(contact.peer, if (contact.relationship == Relationship.INCOMING) "Incoming request" else "Awaiting acceptance") {
-                    if (contact.relationship == Relationship.INCOMING) {
-                        Text("Compare this fingerprint with the other phone before accepting.",
-                            style = MaterialTheme.typography.bodySmall)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { model.contactAction(Kind.ACCEPT, contact.peer.id) }) { Text("Accept") }
-                            OutlinedButton(onClick = { model.contactAction(Kind.DECLINE, contact.peer.id) }) { Text("Decline") }
-                        }
-                    }
-                }
-            }
-        }
-        item { SectionTitle("Friends") }
-        if (friends.isEmpty()) item { Text("Connect to someone nearby and send a friend request to start a conversation.") }
-        items(friends, key = { "friend-${it.peer.id}" }) { contact ->
-            PeerRow(contact.peer, routeLabel(state.reachable[contact.peer.id])) {
-                TextButton(onClick = { model.viewConversation(contact.peer.id) }) { Text("Open conversation") }
-            }
-        }
-        val newPeers = state.reachable.values.filter { route ->
-            state.contacts.none { it.peer.id == route.peer.id && it.relationship in
-                listOf(Relationship.FRIEND, Relationship.INCOMING, Relationship.OUTGOING) }
-        }
-        if (newPeers.isNotEmpty()) {
-            item { SectionTitle("Reachable people") }
-            items(newPeers, key = { "reachable-${it.peer.id}" }) { reachable ->
-                PeerRow(reachable.peer, routeLabel(reachable)) {
-                    TextButton(onClick = { model.contactAction(Kind.REQUEST, reachable.peer.id) }) { Text("Send friend request") }
-                }
-            }
-        }
-        if (pastContacts.isNotEmpty()) {
-            item { SectionTitle("Past conversations") }
-            items(pastContacts, key = { "history-${it.peer.id}" }) { contact ->
-                PeerRow(contact.peer, "History") {
-                    TextButton(onClick = { model.viewConversation(contact.peer.id) }) { Text("View history") }
-                }
-            }
-        }
-        item { Spacer(Modifier.padding(bottom = 12.dp)) }
-    }
-}
-
-@Composable
-private fun SectionTitle(title: String) {
+internal fun SectionTitle(title: String) {
     Text(title, modifier = Modifier.padding(top = 8.dp),
         style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
 }
 
 @Composable
-private fun PeerRow(peer: Peer, status: String, content: @Composable () -> Unit) {
+internal fun PeerRow(peer: Peer, status: String, content: @Composable () -> Unit) {
     Surface(shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(peer.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
@@ -361,7 +308,7 @@ private fun Conversation(
         if (state.messages.isNotEmpty()) list.scrollToItem(state.messages.lastIndex)
     }
     Column(Modifier.fillMaxSize()) {
-        TextButton(onClick = { model.viewConversation(null) }) { Text("Back to friends") }
+        TextButton(onClick = { model.viewConversation(null) }) { Text("Back to chats") }
         Text(peer.name, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
         Text(if (reachable) routeLabel(state.reachable[peer.id]) else "Offline · History available",
             style = MaterialTheme.typography.bodyMedium)
@@ -383,6 +330,11 @@ private fun Conversation(
         }
         if (state.voicePeer == peer.id) state.voiceStatus?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
         if (contact.relationship == Relationship.FRIEND) {
+            Row(Modifier.padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                AppIcon(R.drawable.ic_headphones, Modifier.size(18.dp))
+                Text("For a better push-to-talk experience, use headphones.", style = MaterialTheme.typography.bodySmall)
+            }
             if (reachable && !microphoneAllowed) {
                 OutlinedButton(onClick = requestMic) { Text("Enable push-to-talk") }
             } else {
@@ -431,7 +383,10 @@ private fun Conversation(
             onClick = { if (model.sendMessage(peer.id, draft)) draft = "" },
             enabled = reachable && draft.isNotBlank(),
             modifier = Modifier.align(Alignment.End).padding(top = 8.dp, bottom = 10.dp)
-        ) { Text("Send") }
+        ) {
+            AppIcon(R.drawable.ic_send, Modifier.size(18.dp))
+            Text("Send", Modifier.padding(start = 8.dp))
+        }
     }
 }
 
@@ -460,12 +415,15 @@ private fun TalkControl(peer: Peer, enabled: Boolean, talking: Boolean, model: O
         shape = RoundedCornerShape(20.dp),
         color = if (talking) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
     ) {
-        Text("Hold to talk", modifier = Modifier.padding(horizontal = 16.dp, vertical = 13.dp),
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.48f))
+        Row(Modifier.padding(horizontal = 16.dp, vertical = 13.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            AppIcon(R.drawable.ic_mic, Modifier.size(20.dp))
+            Text("Hold to talk", color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.48f))
+        }
     }
 }
 
-private fun routeLabel(reachable: Reachable?): String = when (val hops = reachable?.route?.hops) {
+internal fun routeLabel(reachable: Reachable?): String = when (val hops = reachable?.route?.hops) {
     null -> "Offline"
     1 -> "Online · Bluetooth"
     else -> "Online · $hops hops"
@@ -476,7 +434,7 @@ private fun CallHistory(calls: List<CallRecord>, back: () -> Unit) {
     val conversations = remember(calls) { groupVoiceHistory(calls) }
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
-            TextButton(onClick = back) { Text("Back to friends") }
+            TextButton(onClick = back) { Text("Back to chats") }
             SectionTitle("Call history")
         }
         if (conversations.isEmpty()) item { Text("Push-to-talk conversations will appear here.") }

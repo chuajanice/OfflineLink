@@ -12,15 +12,21 @@ OfflineLink is an Android app for exchanging text and push-to-talk voice over Bl
 
 1. Pair the phones in Android **Bluetooth settings**. Install and open the same OfflineLink build on both phones. If an older test app is installed, stop its offline service before starting the current build.
 2. Create an offline profile on each phone. Keep Bluetooth on. For an offline test, turn off mobile data and Wi-Fi.
-3. Tap **Start Bluetooth** on both phones and allow nearby-device access. On one phone, select the other under **Paired devices**. Initiate each connection from one side only.
-4. When the app reports a Bluetooth connection, find the other phone under **Reachable people** and send a friend request. On the recipient, compare the fingerprint with the sender's profile fingerprint and accept. If the connection forms but the peer stays unavailable, check that the two phones' clocks are within two minutes of each other.
+3. On both phones, open **Devices**, enable the background connection, and grant **Nearby devices** access. For the first connection, keep **Devices** open on both phones, then select the other phone under **Paired devices** from one side.
+4. Under **Reachable people**, send a friend request. The recipient can compare fingerprints and accept it under **Chats**. OfflineLink remembers the Bluetooth address after authenticating the accepted friend. Existing friends may need one manual connection after upgrading. If a connected friend stays unavailable, check that both clocks are within about two minutes of each other.
 5. Open the conversation under **Friends** and send a numbered text in each direction. **Delivered** appears when the recipient stores the message. While a friend is offline, history stays readable and the composer is disabled.
-6. Select **Enable push-to-talk** and grant microphone access. Hold **Hold to talk**, wait for **Talking**, speak, and release. Repeat in the other direction. **Call history** groups bursts with the same friend when the gap is 60 seconds or less.
-7. To receive alerts while the app is in the background, select **Enable message and voice alerts** if shown. Lock the receiving phone and send a text and a voice burst. The ongoing notification can stop the Bluetooth service.
+6. Select **Enable push-to-talk** and grant microphone access. Hold **Hold to talk**, wait for **Talking**, speak, and release. Headphones can improve the listening experience. **Chats → Call history** groups bursts with the same friend when the gap is 60 seconds or less.
+
+## Background delivery and alerts
+
+- After the first permission grant, OfflineLink listens for Bluetooth connections while the app is in the background. It tries remembered paired friends with a delay between attempts. A friend must be within Bluetooth range and running OfflineLink's connection service before a connection can succeed. Turning Bluetooth off closes the links and stops attempts. Turning it back on resumes them while background connection is enabled.
+- Enable **Message alerts** on Home. New texts can show a banner when the display is on and appear on the lock screen when allowed. Android's notification settings, Do Not Disturb, and device settings control the banner, sound, and lock-screen visibility. Tap an alert to open the conversation.
+- To test background delivery, return to the Android home screen on the receiver without force-stopping OfflineLink. Send a text and a voice burst, repeat with the screen locked, then repeat after turning Bluetooth off and back on. **Pause background connection** stops the service until it is enabled again.
+- Android may resume the service after a restart and unlock. A phone that is powered off cannot receive. After force-stopping the app, reopen OfflineLink. Device battery restrictions can interrupt the service.
 
 ## Relay across three or more phones
 
-1. Pair A with B and B with C in Android settings. Start Bluetooth in OfflineLink on all three phones.
+1. Pair A with B and B with C in Android settings. Open Devices and enable the background connection on all three phones.
 2. Create links A–B and B–C from within OfflineLink. On B, turn on **Relay for nearby phones**.
 3. A and C should appear to each other as **2 hops**. Add A and C as friends and exchange a numbered text and a voice burst in each direction. B does not need to be friends with either endpoint.
 4. Turn the relay switch off on B and confirm A and C lose the route while B retains its direct links. Turn relay back on, confirm **2 hops** returns, and send a fresh numbered text.
