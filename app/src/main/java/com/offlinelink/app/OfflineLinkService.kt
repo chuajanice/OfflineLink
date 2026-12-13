@@ -195,6 +195,10 @@ internal object OfflineNotifications {
         context.getSystemService(NotificationManager::class.java).notify(id, notification)
     }
 
+    fun cancelEvent(context: Context, id: Int) {
+        context.getSystemService(NotificationManager::class.java).cancel(id)
+    }
+
     private fun alertsAllowed(context: Context): Boolean = Build.VERSION.SDK_INT < 33 ||
         context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 

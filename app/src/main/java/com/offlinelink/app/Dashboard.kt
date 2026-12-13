@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 // Keep saved navigation identifiers across upgrades.
 internal enum class AppTab(val label: String, @DrawableRes val icon: Int) {
     HOME("Home", R.drawable.ic_home),
+    INBOX("Chats", R.drawable.ic_chat),
     CHATS("Friends", R.drawable.ic_person),
     DEVICES("Devices", R.drawable.ic_bluetooth),
     GUIDE("About", R.drawable.ic_guide)
@@ -59,7 +60,7 @@ internal fun AppIcon(@DrawableRes icon: Int, modifier: Modifier = Modifier, tint
 internal fun HomeScreen(
     state: LinkUi, profile: Profile, notificationsAllowed: Boolean,
     enable: () -> Unit, pause: () -> Unit, openBluetooth: () -> Unit, alerts: () -> Unit,
-    devices: () -> Unit
+    devices: () -> Unit, walkie: () -> Unit
 ) {
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(top = 18.dp, bottom = 20.dp)) {
@@ -90,6 +91,12 @@ internal fun HomeScreen(
                 if (state.backgroundRunning) {
                     TextButton(onClick = pause) { Text("Pause background connection") }
                 }
+            }
+        }
+        item {
+            OutlinedButton(onClick = walkie, modifier = Modifier.fillMaxWidth()) {
+                AppIcon(R.drawable.ic_mic, Modifier.size(20.dp))
+                Text("Walkie-Talkie", Modifier.padding(start = 8.dp))
             }
         }
         item {
@@ -276,7 +283,7 @@ internal fun AboutScreen() {
         item {
             Panel {
                 SectionTitle("Friends and voice")
-                Text("Send a friend request and wait for acceptance before chatting or talking.")
+                Text("Send a friend request before chatting or calling. Open a chat to start a live call, or choose Walkie-Talkie to hold and speak.")
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AppIcon(R.drawable.ic_headphones, Modifier.size(20.dp))
                     Text("Use headphones for clearer push-to-talk.")

@@ -16,6 +16,7 @@ import androidx.core.content.ContextCompat
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -28,6 +29,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -61,6 +63,7 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.text.DateFormat
 import java.util.Date
@@ -179,7 +182,7 @@ private val palette = lightColorScheme(
 private fun OfflineLinkTheme(content: @Composable () -> Unit) =
     MaterialTheme(colorScheme = palette, content = content)
 
-private enum class DetailPage { REQUESTS, CALL_HISTORY }
+private enum class DetailPage { REQUESTS, CALL_HISTORY, WALKIE_TALKIE, WALKIE_HISTORY }
 
 @Composable
 private fun LinkScreen(
@@ -195,9 +198,23 @@ private fun LinkScreen(
     }
     LaunchedEffect(state.openPeerId) {
         if (state.openPeerId != null) {
-            tab = AppTab.CHATS
+            if (tab != AppTab.CHATS) tab = AppTab.INBOX
             detail = null
         }
+    }
+    val liveCall = state.liveCall
+    if (liveCall?.phase == LiveCallPhase.INCOMING) {
+        AlertDialog(
+            onDismissRequest = model::endCall,
+            title = { Text("Incoming voice call") },
+            text = { Text(liveCall.peer.name) },
+            confirmButton = {
+                Button(onClick = { if (microphoneAllowed) model.answerCall() else requestMic() }) {
+                    Text(if (microphoneAllowed) "Answer" else "Enable microphone")
+                }
+            },
+            dismissButton = { TextButton(onClick = model::endCall) { Text("Decline") } }
+        )
     }
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(state.notice) {
@@ -209,6 +226,7 @@ private fun LinkScreen(
     BackHandler(enabled = state.openPeerId != null || detail != null || tab != AppTab.HOME) {
         when {
             state.openPeerId != null -> model.viewConversation(null)
+            detail == DetailPage.WALKIE_HISTORY -> detail = DetailPage.WALKIE_TALKIE
             detail != null -> detail = null
             else -> tab = AppTab.HOME
         }
@@ -234,6 +252,14 @@ private fun LinkScreen(
             Column(Modifier.widthIn(max = 720.dp).fillMaxWidth()) {
                 val profile = state.profile
                 val openContact = state.contacts.firstOrNull { it.peer.id == state.openPeerId }
+                if (liveCall != null && liveCall.phase != LiveCallPhase.INCOMING && openContact?.peer?.id != liveCall.peer.id) {
+                    Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { model.viewConversation(liveCall.peer.id) }, modifier = Modifier.weight(1f)) {
+                            Text(if (liveCall.phase == LiveCallPhase.ACTIVE) "Return to call" else "Return to outgoing call")
+                        }
+                        TextButton(onClick = model::endCall) { Text("End") }
+                    }
+                }
                 when {
                     profile == null -> Registration(model)
                     openContact != null -> Conversation(state, openContact, model, microphoneAllowed, requestMic)
@@ -241,10 +267,18 @@ private fun LinkScreen(
                         detail = null
                         tab = AppTab.DEVICES
                     })
-                    detail == DetailPage.CALL_HISTORY -> CallHistory(state.calls) { detail = null }
+                    detail == DetailPage.CALL_HISTORY -> CallHistory(state.calls, VoiceMode.LIVE_CALL) { detail = null }
+                    detail == DetailPage.WALKIE_HISTORY -> CallHistory(state.calls, VoiceMode.WALKIE_TALKIE) { detail = DetailPage.WALKIE_TALKIE }
+                    detail == DetailPage.WALKIE_TALKIE -> WalkieScreen(
+                        state, model, microphoneAllowed, requestMic,
+                        back = { model.releaseTalk(); detail = null },
+                        history = { model.releaseTalk(); detail = DetailPage.WALKIE_HISTORY }
+                    )
                     else -> when (tab) {
                         AppTab.HOME -> HomeScreen(state, profile, notificationsAllowed, startBluetooth, stopBluetooth,
-                            openBluetooth, requestAlerts) { tab = AppTab.DEVICES }
+                            openBluetooth, requestAlerts, { tab = AppTab.DEVICES }, { detail = DetailPage.WALKIE_TALKIE })
+                        AppTab.INBOX -> InboxScreen(state, model::viewConversation, friends = { tab = AppTab.CHATS },
+                            walkie = { detail = DetailPage.WALKIE_TALKIE }, history = { detail = DetailPage.CALL_HISTORY })
                         AppTab.CHATS -> FriendsScreen(state, model, { detail = DetailPage.REQUESTS }) { detail = DetailPage.CALL_HISTORY }
                         AppTab.DEVICES -> DevicesScreen(state, model, startBluetooth, openBluetooth) { detail = DetailPage.REQUESTS }
                         AppTab.GUIDE -> AboutScreen()
@@ -313,43 +347,45 @@ private fun Conversation(
     LaunchedEffect(state.messages.size) {
         if (state.messages.isNotEmpty()) list.scrollToItem(state.messages.lastIndex)
     }
+    if (confirmRemoval) {
+        AlertDialog(
+            onDismissRequest = { confirmRemoval = false },
+            title = { Text("Remove ${peer.name}?") },
+            text = { Text("Your past messages will stay in this chat.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    model.contactAction(Kind.REMOVE, peer.id)
+                    confirmRemoval = false
+                }) { Text("Remove") }
+            },
+            dismissButton = { TextButton(onClick = { confirmRemoval = false }) { Text("Cancel") } }
+        )
+    }
     Column(Modifier.fillMaxSize()) {
-        TextButton(onClick = { model.viewConversation(null) }) { Text("Back to friends") }
-        Text(peer.name, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-        Text(if (reachable) routeLabel(state.reachable[peer.id]) else "Offline. Chat history available.",
-            style = MaterialTheme.typography.bodyMedium)
-        if (contact.lastActivity > 0 && state.now - contact.lastActivity >= inactivityMillis) {
-            Text("Inactive for at least 5 minutes", style = MaterialTheme.typography.bodySmall)
+        Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { model.viewConversation(null) }) { Text("Back") }
+            Column(Modifier.weight(1f).padding(horizontal = 6.dp)) {
+                Text(peer.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(routeLabel(state.reachable[peer.id]), style = MaterialTheme.typography.bodySmall)
+            }
+            TextButton(enabled = reachable && state.liveCall == null && state.voicePeer == null,
+                onClick = { if (microphoneAllowed) model.startCall(peer.id) else requestMic() }) {
+                AppIcon(R.drawable.ic_call, Modifier.size(20.dp))
+                Text("Call", Modifier.padding(start = 6.dp))
+            }
         }
-        if (contact.relationship == Relationship.FRIEND) {
-            if (confirmRemoval) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = {
-                        model.contactAction(Kind.REMOVE, peer.id)
-                        confirmRemoval = false
-                    }) { Text("Confirm removal") }
-                    TextButton(onClick = { confirmRemoval = false }) { Text("Cancel") }
+        state.liveCall?.takeIf { it.peer.id == peer.id && it.phase != LiveCallPhase.INCOMING }?.let { call ->
+            Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
+                Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (call.phase == LiveCallPhase.ACTIVE) "Voice call in progress" else "Calling…",
+                        modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    TextButton(onClick = model::endCall) { Text(if (call.phase == LiveCallPhase.ACTIVE) "End call" else "Cancel") }
                 }
-            } else {
-                TextButton(onClick = { confirmRemoval = true }) { Text("Remove friend") }
             }
         }
-        if (state.voicePeer == peer.id) state.voiceStatus?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-        if (contact.relationship == Relationship.FRIEND) {
-            Row(Modifier.padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                AppIcon(R.drawable.ic_headphones, Modifier.size(18.dp))
-                Text("Use headphones for clearer audio.", style = MaterialTheme.typography.bodySmall)
-            }
-            if (reachable && !microphoneAllowed) {
-                OutlinedButton(onClick = requestMic) { Text("Enable push-to-talk") }
-            } else {
-                TalkControl(
-                    peer, reachable && microphoneAllowed, state.voicePeer == peer.id, model
-                )
-            }
-        }
-        HorizontalDivider(Modifier.padding(top = 8.dp))
+        HorizontalDivider()
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth().padding(vertical = 10.dp),
             state = list,
@@ -363,7 +399,8 @@ private fun Conversation(
                 ) {
                     Surface(
                         color = if (message.outgoing) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                        shape = RoundedCornerShape(14.dp),
+                        shape = if (message.outgoing) RoundedCornerShape(18.dp, 18.dp, 5.dp, 18.dp)
+                            else RoundedCornerShape(18.dp, 18.dp, 18.dp, 5.dp),
                         modifier = Modifier.fillMaxWidth(0.82f)
                     ) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -377,27 +414,33 @@ private fun Conversation(
                 }
             }
         }
-        OutlinedTextField(
-            value = draft,
-            onValueChange = { if (it.length <= maxMessageLength) draft = it },
-            placeholder = { Text(if (reachable) "Write a message" else "Messaging is unavailable offline") },
-            enabled = reachable,
-            maxLines = 4,
-            modifier = Modifier.fillMaxWidth()
-        )
-        Button(
-            onClick = { if (model.sendMessage(peer.id, draft)) draft = "" },
-            enabled = reachable && draft.isNotBlank(),
-            modifier = Modifier.align(Alignment.End).padding(top = 8.dp, bottom = 10.dp)
-        ) {
-            AppIcon(R.drawable.ic_send, Modifier.size(18.dp))
-            Text("Send", Modifier.padding(start = 8.dp))
+        Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { if (it.length <= maxMessageLength) draft = it },
+                placeholder = { Text(if (reachable) "Message" else "Messaging unavailable") },
+                enabled = reachable,
+                maxLines = 4,
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = { if (model.sendMessage(peer.id, draft)) draft = "" },
+                enabled = reachable && draft.isNotBlank()
+            ) {
+                AppIcon(R.drawable.ic_send, Modifier.size(18.dp))
+                Text("Send", Modifier.padding(start = 6.dp))
+            }
+        }
+        if (contact.relationship == Relationship.FRIEND) {
+            TextButton(onClick = { confirmRemoval = true }) { Text("Remove friend") }
         }
     }
 }
 
 @Composable
-private fun TalkControl(peer: Peer, enabled: Boolean, talking: Boolean, model: OfflineLinkModel) {
+internal fun TalkControl(peer: Peer, enabled: Boolean, talking: Boolean, model: OfflineLinkModel) {
     val touch = if (enabled) Modifier.pointerInput(peer.id) {
         detectTapGestures(onPress = {
             model.pressTalk(peer.id)
@@ -436,14 +479,17 @@ internal fun routeLabel(reachable: Reachable?): String = when (val hops = reacha
 }
 
 @Composable
-private fun CallHistory(calls: List<CallRecord>, back: () -> Unit) {
-    val conversations = remember(calls) { groupVoiceHistory(calls) }
+private fun CallHistory(calls: List<CallRecord>, mode: VoiceMode, back: () -> Unit) {
+    val conversations = remember(calls, mode) {
+        val matching = calls.filter { it.mode == mode }
+        if (mode == VoiceMode.LIVE_CALL) matching.map { VoiceConversation(listOf(it)) } else groupVoiceHistory(matching)
+    }
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
-            TextButton(onClick = back) { Text("Back to friends") }
-            SectionTitle("Call history")
+            TextButton(onClick = back) { Text("Back") }
+            SectionTitle(if (mode == VoiceMode.LIVE_CALL) "Call history" else "Walkie-talkie history")
         }
-        if (conversations.isEmpty()) item { Text("Push-to-talk conversations will appear here.") }
+        if (conversations.isEmpty()) item { Text("No voice history yet.") }
         items(conversations, key = { "${it.first.peer.id}-${it.first.id}-${it.first.outgoing}" }) { conversation ->
             val call = conversation.first
             val count = conversation.bursts.size

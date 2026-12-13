@@ -12,7 +12,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-internal class LocalStore(context: Context) : SQLiteOpenHelper(context, "offlinelink.db", null, 3) {
+internal class LocalStore(context: Context) : SQLiteOpenHelper(context, "offlinelink.db", null, 4) {
     override fun onConfigure(db: SQLiteDatabase) {
         db.setForeignKeyConstraintsEnabled(true)
     }
@@ -39,9 +39,10 @@ internal class LocalStore(context: Context) : SQLiteOpenHelper(context, "offline
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        check(oldVersion in 1..2 && newVersion == 3)
+        check(oldVersion in 1..3 && newVersion == 4)
         if (oldVersion == 1) createCalls(db)
-        createFriendDevices(db)
+        else db.execSQL("ALTER TABLE calls ADD COLUMN mode TEXT NOT NULL DEFAULT 'WALKIE_TALKIE'")
+        if (oldVersion < 3) createFriendDevices(db)
     }
 
     private fun createFriendDevices(db: SQLiteDatabase) {
@@ -76,6 +77,7 @@ internal class LocalStore(context: Context) : SQLiteOpenHelper(context, "offline
                 started_at INTEGER NOT NULL,
                 duration INTEGER NOT NULL,
                 result TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'WALKIE_TALKIE',
                 PRIMARY KEY(peer_id, id, outgoing)
             )
         """.trimIndent())
@@ -90,17 +92,18 @@ internal class LocalStore(context: Context) : SQLiteOpenHelper(context, "offline
             put("started_at", call.startedAt)
             put("duration", call.durationMillis)
             put("result", call.result.name)
+            put("mode", call.mode.name)
         }, SQLiteDatabase.CONFLICT_IGNORE)
     }
 
     fun calls(): List<CallRecord> = readableDatabase.rawQuery(
-        "SELECT calls.id, peer_id, name, outgoing, started_at, duration, result FROM calls JOIN peers ON peer_id=peers.id ORDER BY started_at DESC",
+        "SELECT calls.id, peer_id, name, outgoing, started_at, duration, result, mode FROM calls JOIN peers ON peer_id=peers.id ORDER BY started_at DESC",
         null
     ).use {
         buildList {
             while (it.moveToNext()) {
                 add(CallRecord(it.getString(0), Peer(it.getString(1), it.getString(2)), it.getInt(3) == 1,
-                    it.getLong(4), it.getLong(5), CallResult.valueOf(it.getString(6))))
+                    it.getLong(4), it.getLong(5), CallResult.valueOf(it.getString(6)), VoiceMode.valueOf(it.getString(7))))
             }
         }
     }
@@ -230,6 +233,26 @@ internal class LocalStore(context: Context) : SQLiteOpenHelper(context, "offline
 
     fun failInterruptedMessages() {
         writableDatabase.execSQL("UPDATE messages SET delivery='FAILED' WHERE outgoing=1 AND delivery IN ('SENDING','SENT')")
+    }
+
+    fun conversations(): List<ConversationSummary> = readableDatabase.rawQuery(
+        """
+        SELECT p.id, p.name, m.id, m.outgoing, m.body, m.created_at
+        FROM peers p
+        JOIN messages m ON m.rowid = (
+            SELECT rowid FROM messages WHERE peer_id = p.id ORDER BY created_at DESC, rowid DESC LIMIT 1
+        )
+        ORDER BY m.created_at DESC, m.rowid DESC
+        """.trimIndent(), null
+    ).use {
+        buildList {
+            while (it.moveToNext()) {
+                val peer = Peer(it.getString(0), it.getString(1))
+                val outgoing = it.getInt(3) == 1
+                val preview = MessageCipher.decrypt(peer.id, it.getString(2), outgoing, it.getBlob(4))
+                add(ConversationSummary(peer, preview, outgoing, it.getLong(5)))
+            }
+        }
     }
 
     fun messages(peerId: String): List<Message> = readableDatabase.rawQuery(

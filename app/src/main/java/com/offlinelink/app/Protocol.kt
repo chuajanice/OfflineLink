@@ -11,6 +11,7 @@ internal val deviceIdPattern = Regex("[0-9a-f]{64}")
 
 internal data class Profile(val id: String, val name: String, val registeredAt: Long)
 internal data class Peer(val id: String, val name: String)
+internal data class ConversationSummary(val peer: Peer, val preview: String, val outgoing: Boolean, val createdAt: Long)
 internal enum class Relationship { INCOMING, OUTGOING, FRIEND, DECLINED, REMOVED }
 internal enum class Delivery { SENDING, SENT, DELIVERED, FAILED }
 internal data class Contact(val peer: Peer, val relationship: Relationship, val lastActivity: Long)

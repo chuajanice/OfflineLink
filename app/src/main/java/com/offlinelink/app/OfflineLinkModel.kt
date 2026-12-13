@@ -25,6 +25,8 @@ internal data class LinkUi(
     val bluetoothCount: Int = 0,
     val contacts: List<Contact> = emptyList(),
     val calls: List<CallRecord> = emptyList(),
+    val liveCall: LiveCall? = null,
+    val conversations: List<ConversationSummary> = emptyList(),
     val voicePeer: String? = null,
     val voiceStatus: String? = null,
     val openPeerId: String? = null,
@@ -62,14 +64,29 @@ internal class OfflineLinkModel(private val application: Application) {
         send = { id, frame -> mesh?.send(id, frame.encode(), frame.kind == VoiceKind.AUDIO) == true },
         friend = ::isFriend,
         incoming = { if (!activityVisible) OfflineNotifications.event(application, 12, "Incoming voice from ${it.name}") },
+        callChanged = { call ->
+            val previous = state.value.liveCall
+            mutable.value = mutable.value.copy(liveCall = call)
+            if (call?.phase == LiveCallPhase.INCOMING) {
+                if (!activityVisible) OfflineNotifications.event(application, 13, "Voice call from ${call.peer.name}")
+            } else if (previous?.phase == LiveCallPhase.INCOMING) {
+                OfflineNotifications.cancelEvent(application, 13)
+            }
+        },
         changed = { id, status -> mutable.value = mutable.value.copy(voicePeer = id, voiceStatus = status) },
         record = { call ->
             useStore {
                 store.saveCall(call)
                 mutable.value = mutable.value.copy(calls = store.calls())
             }
-            if (call.outgoing && call.result != CallResult.COMPLETED) {
+            if (call.outgoing && call.result != CallResult.COMPLETED && call.mode == VoiceMode.WALKIE_TALKIE) {
                 notice(if (call.result == CallResult.REJECTED) "${call.peer.name} is busy." else "The voice session could not finish.")
+            } else if (call.outgoing && call.mode == VoiceMode.LIVE_CALL) {
+                when (call.result) {
+                    CallResult.MISSED -> notice("No answer from ${call.peer.name}.")
+                    CallResult.FAILED -> notice("The voice call could not continue.")
+                    else -> Unit
+                }
             }
         })
 
@@ -85,14 +102,17 @@ internal class OfflineLinkModel(private val application: Application) {
             store.failInterruptedMessages()
             mutable.value = mutable.value.copy(profile = store.profile(), calls = store.calls())
             refreshContacts()
+            refreshMessages()
         }
         handler.post(tick)
     }
 
     fun setActivityVisible(visible: Boolean) {
         activityVisible = visible
-        if (!visible) voice.release()
-        else refreshPairedPhones()
+        if (!visible) {
+            voice.release()
+            voice.endCall(preserveIncoming = true)
+        } else refreshPairedPhones()
     }
 
     fun setDevicesVisible(visible: Boolean) {
@@ -243,6 +263,7 @@ internal class OfflineLinkModel(private val application: Application) {
         mutable.value = mutable.value.copy(reachable = reachable)
         reachable.keys.filter { it !in before }.forEach(::syncContact)
         state.value.voicePeer?.takeIf { it !in reachable }?.let(voice::revoke)
+        state.value.liveCall?.peer?.id?.takeIf { it !in reachable }?.let(voice::revoke)
     }
 
     private fun syncContact(id: String) = useStore {
@@ -262,6 +283,25 @@ internal class OfflineLinkModel(private val application: Application) {
         if (!activityVisible || application.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
         if (!voice.press(peer)) notice("Push-to-talk is unavailable while another voice session is active.")
     }
+
+    fun startCall(peerId: String) {
+        val peer = state.value.reachable[peerId]?.peer ?: return
+        if (!canUseMicrophone() || !isFriend(peerId)) return
+        if (!voice.call(peer)) notice("End the current voice session before starting a call.")
+    }
+
+    fun answerCall() {
+        val call = state.value.liveCall?.takeIf { it.phase == LiveCallPhase.INCOMING } ?: return
+        if (canUseMicrophone() && isFriend(call.peer.id) && call.peer.id in state.value.reachable) {
+            viewConversation(call.peer.id)
+            voice.answerCall()
+        }
+    }
+
+    fun endCall() = voice.endCall()
+
+    private fun canUseMicrophone() =
+        activityVisible && application.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     fun releaseTalk() = voice.release()
 
@@ -428,7 +468,10 @@ internal class OfflineLinkModel(private val application: Application) {
     }
 
     private fun refreshMessages() {
-        mutable.value = mutable.value.copy(messages = state.value.openPeerId?.let(store::messages).orEmpty())
+        mutable.value = mutable.value.copy(
+            messages = state.value.openPeerId?.let(store::messages).orEmpty(),
+            conversations = store.conversations()
+        )
     }
 
     fun notice(message: String?) {
