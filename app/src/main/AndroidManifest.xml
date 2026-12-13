@@ -15,7 +15,8 @@
         android:name=".OfflineLinkApp"
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
-        android:icon="@drawable/offlinelink_icon"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="${appLabel}"
         android:theme="@style/AppTheme">
         <service android:name=".OfflineLinkService" android:exported="false" android:foregroundServiceType="connectedDevice" />

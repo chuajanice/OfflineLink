@@ -15,15 +15,19 @@ OfflineLink is an Android app for exchanging text, push-to-talk voice, and exper
 3. Open **Friend requests** from Devices or **Friends → Requests**. Send a request from **Add a friend**. The recipient can compare the fingerprint shown on the sender’s **Home** and accept under **Received**. A sent request is the sender’s consent. Both phones must recognize the friendship before they can exchange messages or voice.
 4. Start a text conversation from **Friends**. After the first text, the conversation appears in **Chats** with a recent-message preview. Offline conversations remain readable.
 5. For push-to-talk, open **Walkie-Talkie** from Home or Chats. Choose an online friend, grant microphone access, and hold **Hold to talk**. **Voice history** groups nearby bursts with the same friend.
-6. For a live call, open a friend’s text chat and tap **Call**. The recipient taps **Answer** or **Decline**. Both phones need microphone access, and both users can talk after acceptance. Keep OfflineLink open during the call and tap **End call** to finish. Live calls are experimental and have a ten-minute limit. Use headphones for clearer audio.
+6. For a live call, open a friend’s text chat and tap the phone icon in the chat header. The recipient taps **Answer** or **Decline**. Both phones need microphone access, and both users can talk after acceptance. Keep OfflineLink open during the call and tap **End call** to finish. Live calls are experimental and have a ten-minute limit. Use headphones for clearer audio.
 
-The **About** tab explains pairing, alerts, and relaying. OfflineLink remembers directly connected friends for reconnection. If an existing friend stays unavailable, connect once manually and check that the phones’ clocks agree within about two minutes.
+**Settings → About** explains pairing, alerts, and relaying. OfflineLink remembers directly connected friends for reconnection. If an existing friend stays unavailable, connect once manually and check that the phones’ clocks agree within about two minutes.
+
+## Appearance and navigation
+
+Open **Settings → Appearance** to choose System, Light, or Dark mode, and an accent: Aura Orange (default), Sage, or Amber. The choice is saved on this phone and applies across the app. Home, Chats, Friends, and Devices are the four primary destinations. The Walkie-Talkie screen is reachable from Home, Chats, and Friends.
 
 ## Background delivery and alerts
 
 - After the first permission grant, OfflineLink listens for Bluetooth connections while the app is in the background. It tries remembered paired friends with a delay between attempts. A friend must be within Bluetooth range and running OfflineLink's connection service before a connection can succeed. Turning Bluetooth off closes the links and stops attempts. Turning it back on resumes them while background connection is enabled.
-- Enable **Message alerts** on Home. New texts can show a banner when the display is on and appear on the lock screen when allowed. Android's notification settings, Do Not Disturb, and device settings control the banner, sound, and lock-screen visibility. Tap an alert to open the conversation.
-- To test background delivery, return to the Android home screen on the receiver without force-stopping OfflineLink. Send a text and a voice burst, repeat with the screen locked, then repeat after turning Bluetooth off and back on. **Pause background connection** stops the service until it is enabled again.
+- Enable **Message alerts** in **Settings**. New texts can show a banner when the display is on and appear on the lock screen when allowed. Android's notification settings, Do Not Disturb, and device settings control the banner, sound, and lock-screen visibility. Tap an alert to open the conversation.
+- To test background delivery, return to the Android home screen on the receiver without force-stopping OfflineLink. Send a text and a voice burst, repeat with the screen locked, then repeat after turning Bluetooth off and back on. **Pause connection** on Home stops the service until it is enabled again.
 - Android may resume the service after a restart and unlock. A phone that is powered off cannot receive. After force-stopping the app, reopen OfflineLink. Device battery restrictions can interrupt the service.
 
 ## Relay across three or more phones

@@ -67,6 +67,7 @@ internal class OfflineLinkModel(private val application: Application) {
         callChanged = { call ->
             val previous = state.value.liveCall
             mutable.value = mutable.value.copy(liveCall = call)
+            if (call == null && previous?.phase == LiveCallPhase.ACTIVE) notice("Call ended.")
             if (call?.phase == LiveCallPhase.INCOMING) {
                 if (!activityVisible) OfflineNotifications.event(application, 13, "Voice call from ${call.peer.name}")
             } else if (previous?.phase == LiveCallPhase.INCOMING) {

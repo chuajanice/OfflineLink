@@ -13,6 +13,11 @@ internal data class LiveCall(val peer: Peer, val phase: LiveCallPhase)
 internal const val maxCallFrames = 30_000
 private const val maxTalkFrames = 3_000
 private const val callTimeout = 25_000L
+
+// Status text is compared by the UI to derive walkie-talkie stages.
+internal const val waitingStatus = "Waiting for the other phone…"
+internal const val listeningPrefix = "Listening to "
+internal const val talkingPrefix = "Talking to "
 internal enum class CallResult { COMPLETED, MISSED, REJECTED, FAILED }
 internal data class CallRecord(
     val id: String, val peer: Peer, val outgoing: Boolean, val startedAt: Long, val durationMillis: Long, val result: CallResult,
@@ -63,7 +68,7 @@ internal class Voice(
         val session = Session(UUID.randomUUID(), peer, true)
         if (!send(peer.id, VoiceFrame(VoiceKind.OFFER, session.id))) return false
         current = session
-        changed(peer.id, "Waiting for the other phone…")
+        changed(peer.id, waitingStatus)
         return true
     }
 
@@ -134,7 +139,7 @@ internal class Voice(
                 return
             }
             incoming(peer)
-            changed(peer.id, "Listening to ${peer.name}")
+            changed(peer.id, "$listeningPrefix${peer.name}")
             return
         }
         if (frame.kind == VoiceKind.AUDIO) {
@@ -231,7 +236,7 @@ internal class Voice(
             session.lastCapture = session.lastAudio
             session.connectedAt = session.lastAudio
             if (session.live) callChanged(LiveCall(session.peer, LiveCallPhase.ACTIVE))
-            else changed(session.peer.id, "Talking to ${session.peer.name}")
+            else changed(session.peer.id, "$talkingPrefix${session.peer.name}")
         } catch (_: Exception) {
             abort(CallResult.FAILED)
         }
