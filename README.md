@@ -1,6 +1,6 @@
 # OfflineLink
 
-OfflineLink is an Android app for exchanging text and push-to-talk voice over Bluetooth. Phones pair in Android settings and use OfflineLink to open an authenticated connection. Users can opt in to forward encrypted traffic between other phones.
+OfflineLink is an Android app for exchanging text and push-to-talk voice over Bluetooth. Phones pair in Android settings and use OfflineLink to open an authenticated connection. Phones relay encrypted traffic by default. Users can turn off Automatic relay in Devices.
 
 ## Build and install
 
@@ -10,12 +10,13 @@ OfflineLink is an Android app for exchanging text and push-to-talk voice over Bl
 
 ## Connect two phones
 
-1. Pair the phones in Android **Bluetooth settings**. Install and open the same OfflineLink build on both phones. If an older test app is installed, stop its offline service before starting the current build.
-2. Create an offline profile on each phone. Keep Bluetooth on. For an offline test, turn off mobile data and Wi-Fi.
-3. On both phones, open **Devices**, enable the background connection, and grant **Nearby devices** access. For the first connection, keep **Devices** open on both phones, then select the other phone under **Paired devices** from one side.
-4. Under **Reachable people**, send a friend request. The recipient can compare fingerprints and accept it under **Chats**. OfflineLink remembers the Bluetooth address after authenticating the accepted friend. Existing friends may need one manual connection after upgrading. If a connected friend stays unavailable, check that both clocks are within about two minutes of each other.
-5. Open the conversation under **Friends** and send a numbered text in each direction. **Delivered** appears when the recipient stores the message. While a friend is offline, history stays readable and the composer is disabled.
-6. Select **Enable push-to-talk** and grant microphone access. Hold **Hold to talk**, wait for **Talking**, speak, and release. Headphones can improve the listening experience. **Chats → Call history** groups bursts with the same friend when the gap is 60 seconds or less.
+1. Pair the phones in Android Bluetooth settings and open the same OfflineLink build on both. Stop the service in any older test app. For an offline test, leave Bluetooth on and turn off Wi-Fi and mobile data.
+2. On both phones, open **Devices**, enable background connection, and grant **Nearby devices** access. Keep Devices open for the first connection, then select the paired phone from one side.
+3. Open **Friend requests** from Devices or **Friends → Requests**. Send a request from **Add a friend**. The recipient can compare the fingerprint shown on the sender’s **Home** and accept under **Received**. A sent request is the sender’s consent. Both phones must recognize the friendship before they can exchange messages or voice.
+4. Open the conversation under **Friends → Online**. Send a numbered text in both directions. **Delivered** means the recipient stored the message. Under **Offline**, past chats remain readable until a friend reconnects.
+5. Grant microphone access for push-to-talk. Hold **Hold to talk**, wait for **Talking**, speak, and release. Use headphones for clearer audio. **Friends → Call history** groups bursts from the same friend when the gap is 60 seconds or less.
+
+The **About** tab explains pairing, alerts, and relaying. OfflineLink remembers directly connected friends for reconnection. If an existing friend stays unavailable, connect once manually and check that the phones’ clocks agree within about two minutes.
 
 ## Background delivery and alerts
 
@@ -27,10 +28,10 @@ OfflineLink is an Android app for exchanging text and push-to-talk voice over Bl
 ## Relay across three or more phones
 
 1. Pair A with B and B with C in Android settings. Open Devices and enable the background connection on all three phones.
-2. Create links A–B and B–C from within OfflineLink. On B, turn on **Relay for nearby phones**.
-3. A and C should appear to each other as **2 hops**. Add A and C as friends and exchange a numbered text and a voice burst in each direction. B does not need to be friends with either endpoint.
-4. Turn the relay switch off on B and confirm A and C lose the route while B retains its direct links. Turn relay back on, confirm **2 hops** returns, and send a fresh numbered text.
-5. An optional four-phone test adds a C–D Bluetooth connection and enables relay on C as well. A and D should then appear as **3 hops**. Compatible hardware must maintain each intermediate link concurrently.
+2. Create links A–B and B–C from within OfflineLink. **Automatic relay** is on by default. If B previously turned it off, its saved choice is preserved under **Devices**.
+3. A and C should appear to each other as **2 hops** in **Friend requests → Add a friend**. Check that they cannot open a new chat before accepting the request. After acceptance, send a numbered text and a voice burst both ways. B can relay without becoming friends with either endpoint.
+4. Turn off **Automatic relay** on B and confirm A and C move to **Friends → Offline** while B retains both direct links. Turn relay back on, confirm the endpoints return to **Online**, and send a fresh numbered text.
+5. An optional four-phone test adds a C–D Bluetooth connection with relay enabled on C. A and D should then appear as **3 hops**. Compatible hardware must maintain each intermediate link concurrently.
 
 ## Transport and privacy
 
@@ -43,6 +44,7 @@ OfflineLink is an Android app for exchanging text and push-to-talk voice over Bl
 | Test | Record |
 | --- | --- |
 | Two-phone connection | Phone models, Android versions, time to connect, and any pairing or connection errors |
+| Friendship and presence | No chat or voice before acceptance, then Online and Offline grouping as the route changes |
 | Offline text and voice | Numbered delivery in both directions, intelligibility, clipping at the end of a burst, and grouped call history |
 | Lock screen | Message and voice reception while the recipient is locked, with notifications enabled |
 | Relaying | Hop count, delivery and voice intelligibility, and path removal and restoration when the relay is switched off and on |

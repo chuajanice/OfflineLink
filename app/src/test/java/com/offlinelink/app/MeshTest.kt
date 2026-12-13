@@ -30,7 +30,7 @@ class MeshTest {
     }
 
     @Test
-    fun requiresOptInAndTwoSidedTrafficLinks() {
+    fun requiresRelayEnabledAndTwoSidedTrafficLinks() {
         val client = listOf(Edge("B", 125))
         val off = mapOf(
             "B" to Topology(false, listOf(Edge("C", 150))),

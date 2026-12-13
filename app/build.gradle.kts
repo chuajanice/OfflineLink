@@ -12,12 +12,17 @@ android {
         applicationId = "com.offlinelink.app"
         minSdk = 31
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.4.0"
+        versionCode = 6
+        versionName = "0.5.0"
         manifestPlaceholders["appLabel"] = "OfflineLink"
     }
 
-    if (providers.gradleProperty("offlineLinkBackgroundTest").isPresent) {
+    if (providers.gradleProperty("offlineLinkRelayTest").isPresent) {
+        buildTypes.getByName("debug") {
+            applicationIdSuffix = ".relaytest"
+            manifestPlaceholders["appLabel"] = "OfflineLink Relay"
+        }
+    } else if (providers.gradleProperty("offlineLinkBackgroundTest").isPresent) {
         buildTypes.getByName("debug") {
             applicationIdSuffix = ".backgroundtest"
             manifestPlaceholders["appLabel"] = "OfflineLink Background"

@@ -169,7 +169,7 @@ internal class LocalStore(context: Context) : SQLiteOpenHelper(context, "offline
         writableDatabase.delete("contact_outbox", "peer_id=? AND id=?", arrayOf(peerId, id))
     }
 
-    fun receiveContactAction(peer: Peer, packet: Packet) {
+    fun receiveContactAction(localId: String, peer: Peer, packet: Packet) {
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -179,13 +179,7 @@ internal class LocalStore(context: Context) : SQLiteOpenHelper(context, "offline
             }, SQLiteDatabase.CONFLICT_IGNORE) != -1L
             if (firstReceipt) {
                 val current = contact(peer.id)?.relationship
-                val next = when (packet.kind) {
-                    Kind.REQUEST -> if (current != Relationship.FRIEND) Relationship.INCOMING else null
-                    Kind.ACCEPT -> if (current == Relationship.OUTGOING || current == Relationship.INCOMING) Relationship.FRIEND else null
-                    Kind.DECLINE -> if (current == Relationship.OUTGOING || current == Relationship.INCOMING) Relationship.DECLINED else null
-                    Kind.REMOVE -> if (current != null) Relationship.REMOVED else null
-                    else -> error("Expected a contact action")
-                }
+                val next = incomingFriendAction(current, packet.kind, keepOutgoing = localId < peer.id)
                 if (next != null) saveRelationship(peer, next)
             }
             db.setTransactionSuccessful()

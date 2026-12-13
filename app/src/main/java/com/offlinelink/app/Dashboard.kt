@@ -42,11 +42,12 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
+// Keep saved navigation identifiers across upgrades.
 internal enum class AppTab(val label: String, @DrawableRes val icon: Int) {
     HOME("Home", R.drawable.ic_home),
-    CHATS("Chats", R.drawable.ic_chat),
+    CHATS("Friends", R.drawable.ic_person),
     DEVICES("Devices", R.drawable.ic_bluetooth),
-    GUIDE("Guide", R.drawable.ic_guide)
+    GUIDE("About", R.drawable.ic_guide)
 }
 
 @Composable
@@ -58,13 +59,14 @@ internal fun AppIcon(@DrawableRes icon: Int, modifier: Modifier = Modifier, tint
 internal fun HomeScreen(
     state: LinkUi, profile: Profile, notificationsAllowed: Boolean,
     enable: () -> Unit, pause: () -> Unit, openBluetooth: () -> Unit, alerts: () -> Unit,
-    devices: () -> Unit, guide: () -> Unit
+    devices: () -> Unit
 ) {
-    LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(16.dp),
+    LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(top = 18.dp, bottom = 20.dp)) {
         item {
-            Text("OfflineLink", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+            Text("OfflineLink", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
             Text(profile.name, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(top = 4.dp))
+            Text("Fingerprint ${profile.id.take(16)}", style = MaterialTheme.typography.bodySmall)
         }
         item {
             Surface(color = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary,
@@ -80,8 +82,6 @@ internal fun HomeScreen(
             Panel {
                 SectionTitle("Stay reachable")
                 Text(connectionStatus(state), fontWeight = FontWeight.SemiBold)
-                Text("Allow Nearby devices access once. OfflineLink can then reconnect to paired friends when Bluetooth is on.",
-                    style = MaterialTheme.typography.bodyMedium)
                 when {
                     !state.backgroundRunning -> Button(onClick = enable) { Text("Enable background connection") }
                     !state.radioOn -> Button(onClick = openBluetooth) { Text("Open Bluetooth settings") }
@@ -95,30 +95,21 @@ internal fun HomeScreen(
         item {
             Panel {
                 SectionTitle("Message alerts")
-                Text(if (notificationsAllowed) "Choose the message sound and lock-screen display in Android settings."
-                    else "Allow notifications for a sound and a banner when a new message arrives.")
                 OutlinedButton(onClick = alerts) { Text(if (notificationsAllowed) "Message alert settings" else "Enable notifications") }
-            }
-        }
-        item {
-            TextButton(onClick = guide) {
-                AppIcon(R.drawable.ic_guide, Modifier.size(20.dp))
-                Text("Setup and feature guide", Modifier.padding(start = 8.dp))
             }
         }
     }
 }
 
 @Composable
-internal fun DevicesScreen(state: LinkUi, model: OfflineLinkModel, enable: () -> Unit, openBluetooth: () -> Unit) {
-    val unconfirmed = state.reachable.values.filter { reachable ->
-        state.contacts.none { it.peer.id == reachable.peer.id &&
-            it.relationship in listOf(Relationship.FRIEND, Relationship.INCOMING, Relationship.OUTGOING) }
-    }
-    LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(14.dp),
+internal fun DevicesScreen(
+    state: LinkUi, model: OfflineLinkModel, enable: () -> Unit,
+    openBluetooth: () -> Unit, openRequests: () -> Unit
+) {
+    LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(top = 18.dp, bottom = 20.dp)) {
         item {
-            ScreenTitle("Devices", "Pair phones and see who is reachable.")
+            ScreenTitle("Devices")
         }
         item {
             Panel {
@@ -126,38 +117,14 @@ internal fun DevicesScreen(state: LinkUi, model: OfflineLinkModel, enable: () ->
                     ConnectionIndicator(state.bluetoothActive && state.bluetoothCount == 0)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(connectionStatus(state), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        Text(if (state.bluetoothActive) "Known Bluetooth friends reconnect automatically."
-                            else "Connections pause while Bluetooth is off.", style = MaterialTheme.typography.bodySmall)
                     }
                 }
                 if (!state.backgroundRunning) Button(onClick = enable) { Text("Enable background connection") }
                 OutlinedButton(onClick = openBluetooth) { Text("Pair in Android settings") }
             }
         }
-        if (state.bluetoothActive) {
-            item {
-                SectionTitle("Paired devices")
-                Text("For a first connection, open Devices on both phones and connect from one phone.")
-            }
-            if (state.pairedPhones.isEmpty()) item { Text("Pair the two phones in Android Bluetooth settings, then return here.") }
-            items(state.pairedPhones, key = { "paired-${it.address}" }) { phone ->
-                Panel {
-                    Text(phone.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    when (phone.state) {
-                        BluetoothLinkState.IDLE -> OutlinedButton(onClick = { model.connectPaired(phone.address) }) { Text("Connect") }
-                        BluetoothLinkState.CONNECTING -> TextButton(onClick = { model.disconnectPaired(phone.address) }) { Text("Connecting… Tap to cancel") }
-                        BluetoothLinkState.CONNECTED -> TextButton(onClick = { model.disconnectPaired(phone.address) }) { Text("Connected. Disconnect") }
-                    }
-                }
-            }
-        }
-        if (unconfirmed.isNotEmpty()) {
-            item { SectionTitle("Reachable people") }
-            items(unconfirmed, key = { "reachable-${it.peer.id}" }) { person ->
-                PeerRow(person.peer, routeLabel(person)) {
-                    Button(onClick = { model.contactAction(Kind.REQUEST, person.peer.id) }) { Text("Send friend request") }
-                }
-            }
+        item {
+            TextButton(onClick = openRequests) { Text("Friend requests") }
         }
         item {
             Panel {
@@ -165,12 +132,35 @@ internal fun DevicesScreen(state: LinkUi, model: OfflineLinkModel, enable: () ->
                     horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     AppIcon(R.drawable.ic_relay, Modifier.size(24.dp))
                     Column(Modifier.weight(1f)) {
-                        Text("Relay for nearby phones", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        Text("Forward encrypted traffic between other phones.", style = MaterialTheme.typography.bodySmall)
+                        Text("Automatic relay", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text("Help forward encrypted messages and voice.", style = MaterialTheme.typography.bodySmall)
                     }
                     Switch(state.relay, model::setRelay, modifier = Modifier.semantics {
-                        contentDescription = "Relay for nearby phones"
+                        contentDescription = "Automatic relay"
                     })
+                }
+            }
+        }
+        if (state.bluetoothActive) {
+            item {
+                SectionTitle("Paired devices")
+                Text("Open Devices on both phones. Connect from one.", style = MaterialTheme.typography.bodySmall)
+            }
+            if (state.pairedPhones.isEmpty()) item { Text("No paired devices.", style = MaterialTheme.typography.bodyMedium) }
+            items(state.pairedPhones, key = { "paired-${it.address}" }) { phone ->
+                Panel {
+                    Text(phone.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    when (phone.state) {
+                        BluetoothLinkState.IDLE -> OutlinedButton(onClick = { model.connectPaired(phone.address) }) { Text("Connect") }
+                        BluetoothLinkState.CONNECTING -> {
+                            Text("Connecting…", style = MaterialTheme.typography.bodySmall)
+                            TextButton(onClick = { model.disconnectPaired(phone.address) }) { Text("Cancel") }
+                        }
+                        BluetoothLinkState.CONNECTED -> {
+                            Text("Connected", style = MaterialTheme.typography.bodySmall)
+                            TextButton(onClick = { model.disconnectPaired(phone.address) }) { Text("Disconnect") }
+                        }
+                    }
                 }
             }
         }
@@ -178,51 +168,50 @@ internal fun DevicesScreen(state: LinkUi, model: OfflineLinkModel, enable: () ->
 }
 
 @Composable
-internal fun ChatsScreen(state: LinkUi, model: OfflineLinkModel, openDevices: () -> Unit, showCalls: () -> Unit) {
-    val friends = state.contacts.filter { it.relationship == Relationship.FRIEND }
-    val requests = state.contacts.filter { it.relationship in listOf(Relationship.INCOMING, Relationship.OUTGOING) }
-    val history = state.contacts.filter { it.lastActivity > 0 && it.relationship != Relationship.FRIEND }
-    LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(14.dp),
+internal fun FriendsScreen(state: LinkUi, model: OfflineLinkModel, openRequests: () -> Unit, showCalls: () -> Unit) {
+    val (online, offline) = state.contacts.filter { it.relationship.canCommunicate() }
+        .partition { it.peer.id in state.reachable }
+    val history = state.contacts.filter { it.lastActivity > 0 && !it.relationship.canCommunicate() }
+    val incomingCount = state.contacts.count { it.relationship == Relationship.INCOMING }
+    LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(top = 18.dp, bottom = 20.dp)) {
         item {
-            ScreenTitle("Chats", "Messages and push-to-talk with friends.")
-            TextButton(onClick = showCalls) {
-                AppIcon(R.drawable.ic_mic, Modifier.size(18.dp))
-                Text("Call history", Modifier.padding(start = 8.dp))
+            ScreenTitle("Friends")
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 8.dp)) {
+                OutlinedButton(onClick = openRequests) {
+                    Text(if (incomingCount == 0) "Requests" else "Requests ($incomingCount)")
+                }
+                TextButton(onClick = showCalls) { Text("Call history") }
             }
         }
-        if (requests.isNotEmpty()) {
-            item { SectionTitle("Friend requests") }
-            items(requests, key = { "request-${it.peer.id}" }) { contact ->
-                PeerRow(contact.peer, if (contact.relationship == Relationship.INCOMING) "Incoming request" else "Awaiting acceptance") {
-                    if (contact.relationship == Relationship.INCOMING) {
-                        Text("Compare this fingerprint with the other phone before accepting.",
-                            style = MaterialTheme.typography.bodySmall)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { model.contactAction(Kind.ACCEPT, contact.peer.id) }) { Text("Accept") }
-                            OutlinedButton(onClick = { model.contactAction(Kind.DECLINE, contact.peer.id) }) { Text("Decline") }
-                        }
-                    }
+        item { SectionTitle("Online (${online.size})") }
+        if (online.isEmpty()) item { Text("No friends are online.", style = MaterialTheme.typography.bodyMedium) }
+        items(online, key = { "friend-${it.peer.id}" }) { contact ->
+            PeerRow(contact.peer, routeLabel(state.reachable[contact.peer.id])) {
+                TextButton(onClick = { model.viewConversation(contact.peer.id) }) {
+                    AppIcon(R.drawable.ic_chat, Modifier.size(18.dp))
+                    Text("Open chat", Modifier.padding(start = 8.dp))
                 }
             }
         }
-        item { SectionTitle("Friends") }
-        if (friends.isEmpty()) item {
-            Panel {
-                Text("Connect a paired phone and send a friend request to start a conversation.")
-                Button(onClick = openDevices) { Text("Open Devices") }
-            }
-        }
-        items(friends, key = { "friend-${it.peer.id}" }) { contact ->
-            PeerRow(contact.peer, routeLabel(state.reachable[contact.peer.id])) {
-                TextButton(onClick = { model.viewConversation(contact.peer.id) }) { Text("Open conversation") }
+        item { SectionTitle("Offline (${offline.size})") }
+        if (offline.isEmpty()) item { Text("No offline friends.", style = MaterialTheme.typography.bodyMedium) }
+        items(offline, key = { "friend-${it.peer.id}" }) { contact ->
+            PeerRow(contact.peer, "Offline") {
+                TextButton(onClick = { model.viewConversation(contact.peer.id) }) {
+                    AppIcon(R.drawable.ic_chat, Modifier.size(18.dp))
+                    Text("View chat", Modifier.padding(start = 8.dp))
+                }
             }
         }
         if (history.isNotEmpty()) {
             item { SectionTitle("Past conversations") }
             items(history, key = { "history-${it.peer.id}" }) { contact ->
                 PeerRow(contact.peer, "History") {
-                    TextButton(onClick = { model.viewConversation(contact.peer.id) }) { Text("View history") }
+                    TextButton(onClick = { model.viewConversation(contact.peer.id) }) {
+                        AppIcon(R.drawable.ic_chat, Modifier.size(18.dp))
+                        Text("View chat", Modifier.padding(start = 8.dp))
+                    }
                 }
             }
         }
@@ -230,51 +219,89 @@ internal fun ChatsScreen(state: LinkUi, model: OfflineLinkModel, openDevices: ()
 }
 
 @Composable
-internal fun GuideScreen(openDevices: () -> Unit) {
-    LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(14.dp),
+internal fun RequestsScreen(state: LinkUi, model: OfflineLinkModel, back: () -> Unit, openDevices: () -> Unit) {
+    val incoming = state.contacts.filter { it.relationship == Relationship.INCOMING }
+    val sent = state.contacts.filter { it.relationship == Relationship.OUTGOING }
+    val available = state.reachable.values.filter { person ->
+        state.contacts.none { it.peer.id == person.peer.id &&
+            it.relationship in listOf(Relationship.FRIEND, Relationship.INCOMING, Relationship.OUTGOING) }
+    }.sortedBy { it.peer.name.lowercase() }
+    LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(top = 10.dp, bottom = 20.dp)) {
+        item {
+            TextButton(onClick = back) { Text("Back") }
+            ScreenTitle("Friend requests")
+        }
+        item { SectionTitle("Received") }
+        if (incoming.isEmpty()) item { Text("No incoming requests.", style = MaterialTheme.typography.bodyMedium) }
+        items(incoming, key = { "incoming-${it.peer.id}" }) { contact ->
+            PeerRow(contact.peer, "Incoming request", showFingerprint = true) {
+                Text("Compare the fingerprint before accepting.", style = MaterialTheme.typography.bodySmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { model.contactAction(Kind.ACCEPT, contact.peer.id) }) { Text("Accept") }
+                    OutlinedButton(onClick = { model.contactAction(Kind.DECLINE, contact.peer.id) }) { Text("Decline") }
+                }
+            }
+        }
+        if (sent.isNotEmpty()) {
+            item { SectionTitle("Sent") }
+            items(sent, key = { "sent-${it.peer.id}" }) { contact ->
+                PeerRow(contact.peer, "Awaiting acceptance") {}
+            }
+        }
+        item { SectionTitle("Add a friend") }
+        if (available.isEmpty()) item {
+            Text("Connect a phone in Devices to find people nearby.", style = MaterialTheme.typography.bodyMedium)
+            TextButton(onClick = openDevices) { Text("Open Devices") }
+        }
+        items(available, key = { "available-${it.peer.id}" }) { person ->
+            PeerRow(person.peer, routeLabel(person), showFingerprint = true) {
+                TextButton(onClick = { model.contactAction(Kind.REQUEST, person.peer.id) }) { Text("Send request") }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun AboutScreen() {
+    LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(top = 18.dp, bottom = 20.dp)) {
-        item { ScreenTitle("Guide", "Set up a phone, start a conversation, and help relay messages.") }
+        item { ScreenTitle("About") }
         item {
             Panel {
-                SectionTitle("Connect for the first time")
-                Text("1. Pair the phones in Android Bluetooth settings.")
-                Text("2. Open Devices on both phones. Enable the background connection and allow Nearby devices access.")
-                Text("3. On one phone, tap Connect under the paired phone. Under Reachable people, send a friend request. The other person can compare the fingerprint and accept from Chats.")
-                Button(onClick = openDevices) { Text("Open Devices") }
+                SectionTitle("Bluetooth connections")
+                Text("Pair in Android settings. Keep Devices open on both phones for the first connection. OfflineLink can reconnect to known friends while Bluetooth is on.")
             }
         }
         item {
             Panel {
-                SectionTitle("Text and push-to-talk")
-                Text("Open a friend’s chat. Type and send a message, or hold the microphone button until it says Talking. Release when you finish speaking.")
+                SectionTitle("Friends and voice")
+                Text("Send a friend request and wait for acceptance before chatting or talking.")
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AppIcon(R.drawable.ic_headphones, Modifier.size(20.dp))
-                    Text("For a better push-to-talk experience, use headphones.")
+                    Text("Use headphones for clearer push-to-talk.")
                 }
             }
         }
         item {
             Panel {
-                SectionTitle("Receive in the background")
-                Text("Leave background connection enabled and Bluetooth on. The app reconnects to known paired friends when it can reach them. Older friends may need one manual connection to be remembered.")
-                Text("Enable message alerts on Home. Android controls the banner, sound, and lock-screen visibility. If the phone is powered off or OfflineLink was force-stopped, reopen the app after turning it back on.")
+                SectionTitle("Background alerts")
+                Text("Enable background connection and message alerts on Home. Android controls the sound, banner, and lock-screen display.")
             }
         }
         item {
             Panel {
-                SectionTitle("What relaying does")
+                SectionTitle("Automatic relay")
                 RelayDiagram(listOf("Phone A", "Relay B", "Phone C"), MaterialTheme.colorScheme.primary)
-                Text("B needs a Bluetooth link to both A and C. Turn on Relay for nearby phones on B in Devices. A and C can then send encrypted messages and voice over two hops.")
-                Text("Relaying can extend reach by using another phone and may use more battery.")
+                Text("With links to A and C, B can relay their encrypted messages and voice. A and C still need to be friends. Turn off Automatic relay in Devices to opt out.")
             }
         }
     }
 }
 
 @Composable
-private fun ScreenTitle(title: String, subtitle: String) {
-    Text(title, style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
-    Text(subtitle, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(top = 4.dp))
+private fun ScreenTitle(title: String) {
+    Text(title, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
 }
 
 @Composable

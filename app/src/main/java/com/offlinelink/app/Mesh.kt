@@ -34,7 +34,7 @@ internal class Mesh(
         val id = link.peer.id
         if (id !in links && links.size >= maxNeighbors) return false
         links.put(id, Neighbor(link))?.link?.close()
-        // Synchronize the recent graph on a new link. Data forwarding is a separate opt-in.
+        // Synchronize the recent graph on a new link. Forwarding follows the device’s relay setting.
         if (relay) nodes.values.filter(::fresh).forEach {
             if (it.frame.remaining > 1) link.send(it.frame.copy(remaining = it.frame.remaining - 1))
         }

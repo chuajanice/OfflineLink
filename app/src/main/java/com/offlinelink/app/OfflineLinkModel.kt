@@ -20,7 +20,7 @@ internal data class LinkUi(
     val bluetoothActive: Boolean = false,
     val hasPairedFriends: Boolean = false,
     val reachable: Map<String, Reachable> = emptyMap(),
-    val relay: Boolean = false,
+    val relay: Boolean = true,
     val pairedPhones: List<PairedPhone> = emptyList(),
     val bluetoothCount: Int = 0,
     val contacts: List<Contact> = emptyList(),
@@ -40,7 +40,7 @@ internal class OfflineLinkModel(private val application: Application) {
     private val battery = application.getSystemService(BatteryManager::class.java)
     private val mutable = MutableStateFlow(LinkUi(
         automaticBluetooth = settings.getBoolean(automaticKey, true),
-        relay = settings.getBoolean("relay", false)
+        relay = settings.getBoolean("relay", true)
     ))
     val state = mutable.asStateFlow()
     private val pendingMessages = mutableMapOf<String, PendingMessage>()
@@ -60,7 +60,7 @@ internal class OfflineLinkModel(private val application: Application) {
 
     private val voice = Voice(handler,
         send = { id, frame -> mesh?.send(id, frame.encode(), frame.kind == VoiceKind.AUDIO) == true },
-        friend = { id -> state.value.contacts.any { it.peer.id == id && it.relationship == Relationship.FRIEND } },
+        friend = ::isFriend,
         incoming = { if (!activityVisible) OfflineNotifications.event(application, 12, "Incoming voice from ${it.name}") },
         changed = { id, status -> mutable.value = mutable.value.copy(voicePeer = id, voiceStatus = status) },
         record = { call ->
@@ -292,7 +292,7 @@ internal class OfflineLinkModel(private val application: Application) {
     fun sendMessage(peerId: String, rawBody: String): Boolean {
         val body = rawBody.trim()
         if (body.isEmpty() || body.length > maxMessageLength || peerId !in state.value.reachable ||
-            state.value.contacts.none { it.peer.id == peerId && it.relationship == Relationship.FRIEND }) return false
+            !isFriend(peerId)) return false
         return useStore {
             val id = UUID.randomUUID().toString()
             val packet = Packet(Kind.TEXT, id, body)
@@ -303,6 +303,9 @@ internal class OfflineLinkModel(private val application: Application) {
             refreshMessages()
         }
     }
+
+    private fun isFriend(peerId: String): Boolean =
+        state.value.contacts.any { it.peer.id == peerId && it.relationship.canCommunicate() }
 
     private fun onPayload(peer: Peer, frame: MeshFrame.Mail, payload: ByteArray) {
         if (frame.destination != state.value.profile?.id) return
@@ -324,13 +327,14 @@ internal class OfflineLinkModel(private val application: Application) {
         useStore {
             when (packet.kind) {
                 Kind.REQUEST, Kind.ACCEPT, Kind.DECLINE, Kind.REMOVE -> {
-                    store.receiveContactAction(peer, packet)
+                    val localId = state.value.profile?.id ?: return@useStore
+                    store.receiveContactAction(localId, peer, packet)
                     if (packet.kind == Kind.REMOVE) voice.revoke(peer.id)
                     send(peer.id, Packet(Kind.CONTROL_ACK, packet.reference))
                     refreshContacts()
                 }
                 Kind.CONTROL_ACK -> store.acknowledgeContactAction(peer.id, packet.reference)
-                Kind.TEXT -> if (store.contact(peer.id)?.relationship == Relationship.FRIEND) {
+                Kind.TEXT -> if (isFriend(peer.id)) {
                     send(peer.id, Packet(Kind.RECEIVED, packet.reference))
                     val inserted = store.saveMessage(Message(packet.reference, peer.id, false, packet.body, System.currentTimeMillis(), Delivery.DELIVERED))
                     send(peer.id, Packet(Kind.DELIVERED, packet.reference))

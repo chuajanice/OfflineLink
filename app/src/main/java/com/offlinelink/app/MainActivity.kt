@@ -179,14 +179,16 @@ private val palette = lightColorScheme(
 private fun OfflineLinkTheme(content: @Composable () -> Unit) =
     MaterialTheme(colorScheme = palette, content = content)
 
+private enum class DetailPage { REQUESTS, CALL_HISTORY }
+
 @Composable
 private fun LinkScreen(
     state: LinkUi, model: OfflineLinkModel, microphoneAllowed: Boolean, notificationsAllowed: Boolean,
     startBluetooth: () -> Unit, stopBluetooth: () -> Unit, requestMic: () -> Unit, requestAlerts: () -> Unit, openBluetooth: () -> Unit
 ) {
     var tab by rememberSaveable { mutableStateOf(AppTab.HOME) }
-    var showCalls by rememberSaveable { mutableStateOf(false) }
-    val canPair = state.profile != null && tab == AppTab.DEVICES && state.openPeerId == null && !showCalls
+    var detail by rememberSaveable { mutableStateOf<DetailPage?>(null) }
+    val canPair = state.profile != null && tab == AppTab.DEVICES && state.openPeerId == null && detail == null
     DisposableEffect(model, canPair) {
         model.setDevicesVisible(canPair)
         onDispose { model.setDevicesVisible(false) }
@@ -194,7 +196,7 @@ private fun LinkScreen(
     LaunchedEffect(state.openPeerId) {
         if (state.openPeerId != null) {
             tab = AppTab.CHATS
-            showCalls = false
+            detail = null
         }
     }
     val snackbar = remember { SnackbarHostState() }
@@ -204,10 +206,10 @@ private fun LinkScreen(
             model.notice(null)
         }
     }
-    BackHandler(enabled = state.openPeerId != null || showCalls || tab != AppTab.HOME) {
+    BackHandler(enabled = state.openPeerId != null || detail != null || tab != AppTab.HOME) {
         when {
             state.openPeerId != null -> model.viewConversation(null)
-            showCalls -> showCalls = false
+            detail != null -> detail = null
             else -> tab = AppTab.HOME
         }
     }
@@ -215,7 +217,7 @@ private fun LinkScreen(
         containerColor = MaterialTheme.colorScheme.surface,
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = {
-            if (state.profile != null && state.openPeerId == null && !showCalls) {
+            if (state.profile != null && state.openPeerId == null && detail == null) {
                 NavigationBar {
                     AppTab.entries.forEach { destination ->
                         NavigationBarItem(selected = tab == destination, onClick = { tab = destination },
@@ -235,13 +237,17 @@ private fun LinkScreen(
                 when {
                     profile == null -> Registration(model)
                     openContact != null -> Conversation(state, openContact, model, microphoneAllowed, requestMic)
-                    showCalls -> CallHistory(state.calls) { showCalls = false }
+                    detail == DetailPage.REQUESTS -> RequestsScreen(state, model, back = { detail = null }, openDevices = {
+                        detail = null
+                        tab = AppTab.DEVICES
+                    })
+                    detail == DetailPage.CALL_HISTORY -> CallHistory(state.calls) { detail = null }
                     else -> when (tab) {
                         AppTab.HOME -> HomeScreen(state, profile, notificationsAllowed, startBluetooth, stopBluetooth,
-                            openBluetooth, requestAlerts, { tab = AppTab.DEVICES }, { tab = AppTab.GUIDE })
-                        AppTab.CHATS -> ChatsScreen(state, model, { tab = AppTab.DEVICES }) { showCalls = true }
-                        AppTab.DEVICES -> DevicesScreen(state, model, startBluetooth, openBluetooth)
-                        AppTab.GUIDE -> GuideScreen { tab = AppTab.DEVICES }
+                            openBluetooth, requestAlerts) { tab = AppTab.DEVICES }
+                        AppTab.CHATS -> FriendsScreen(state, model, { detail = DetailPage.REQUESTS }) { detail = DetailPage.CALL_HISTORY }
+                        AppTab.DEVICES -> DevicesScreen(state, model, startBluetooth, openBluetooth) { detail = DetailPage.REQUESTS }
+                        AppTab.GUIDE -> AboutScreen()
                     }
                 }
             }
@@ -280,16 +286,16 @@ private fun Registration(model: OfflineLinkModel) {
 @Composable
 internal fun SectionTitle(title: String) {
     Text(title, modifier = Modifier.padding(top = 8.dp),
-        style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+        style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
 }
 
 @Composable
-internal fun PeerRow(peer: Peer, status: String, content: @Composable () -> Unit) {
+internal fun PeerRow(peer: Peer, status: String, showFingerprint: Boolean = false, content: @Composable () -> Unit) {
     Surface(shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(peer.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Text(status, style = MaterialTheme.typography.bodyMedium)
-            Text(peer.id.take(16), style = MaterialTheme.typography.bodySmall)
+            if (showFingerprint) Text("Fingerprint ${peer.id.take(16)}", style = MaterialTheme.typography.bodySmall)
             content()
         }
     }
@@ -308,9 +314,9 @@ private fun Conversation(
         if (state.messages.isNotEmpty()) list.scrollToItem(state.messages.lastIndex)
     }
     Column(Modifier.fillMaxSize()) {
-        TextButton(onClick = { model.viewConversation(null) }) { Text("Back to chats") }
+        TextButton(onClick = { model.viewConversation(null) }) { Text("Back to friends") }
         Text(peer.name, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-        Text(if (reachable) routeLabel(state.reachable[peer.id]) else "Offline · History available",
+        Text(if (reachable) routeLabel(state.reachable[peer.id]) else "Offline. Chat history available.",
             style = MaterialTheme.typography.bodyMedium)
         if (contact.lastActivity > 0 && state.now - contact.lastActivity >= inactivityMillis) {
             Text("Inactive for at least 5 minutes", style = MaterialTheme.typography.bodySmall)
@@ -333,7 +339,7 @@ private fun Conversation(
             Row(Modifier.padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 AppIcon(R.drawable.ic_headphones, Modifier.size(18.dp))
-                Text("For a better push-to-talk experience, use headphones.", style = MaterialTheme.typography.bodySmall)
+                Text("Use headphones for clearer audio.", style = MaterialTheme.typography.bodySmall)
             }
             if (reachable && !microphoneAllowed) {
                 OutlinedButton(onClick = requestMic) { Text("Enable push-to-talk") }
@@ -374,7 +380,7 @@ private fun Conversation(
         OutlinedTextField(
             value = draft,
             onValueChange = { if (it.length <= maxMessageLength) draft = it },
-            placeholder = { Text(if (reachable) "Type a message" else "Connect to this friend to send a message") },
+            placeholder = { Text(if (reachable) "Write a message" else "Messaging is unavailable offline") },
             enabled = reachable,
             maxLines = 4,
             modifier = Modifier.fillMaxWidth()
@@ -425,8 +431,8 @@ private fun TalkControl(peer: Peer, enabled: Boolean, talking: Boolean, model: O
 
 internal fun routeLabel(reachable: Reachable?): String = when (val hops = reachable?.route?.hops) {
     null -> "Offline"
-    1 -> "Online · Bluetooth"
-    else -> "Online · $hops hops"
+    1 -> "Online via Bluetooth"
+    else -> "Online via $hops hops"
 }
 
 @Composable
@@ -434,7 +440,7 @@ private fun CallHistory(calls: List<CallRecord>, back: () -> Unit) {
     val conversations = remember(calls) { groupVoiceHistory(calls) }
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
-            TextButton(onClick = back) { Text("Back to chats") }
+            TextButton(onClick = back) { Text("Back to friends") }
             SectionTitle("Call history")
         }
         if (conversations.isEmpty()) item { Text("Push-to-talk conversations will appear here.") }
