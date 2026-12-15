@@ -5,25 +5,27 @@ import android.os.SystemClock
 import java.util.UUID
 import java.util.concurrent.Executors
 
-internal enum class VoiceKind { OFFER, READY, AUDIO, END, BUSY, CALL_OFFER, CALL_ACCEPT, CALL_DECLINE }
+internal enum class VoiceKind { OFFER, READY, AUDIO, END, BUSY, CALL_OFFER, CALL_ACCEPT, CALL_DECLINE, RECORD_OFFER, RECORD_CHUNK, RECORD_ACK }
 internal enum class VoiceMode { WALKIE_TALKIE, LIVE_CALL }
 internal enum class LiveCallPhase { OUTGOING, INCOMING, ACTIVE }
-internal data class LiveCall(val peer: Peer, val phase: LiveCallPhase)
+internal data class LiveCall(val peer: Peer, val phase: LiveCallPhase, val connectedAt: Long = 0L)
 
-internal const val maxCallFrames = 30_000
-private const val maxTalkFrames = 3_000
+internal const val maxCallFrames = Int.MAX_VALUE
+private const val transferRetryMs = 1500L
+private const val maxTransferAttempts = 8
 private const val callTimeout = 25_000L
 
 // Status text is compared by the UI to derive walkie-talkie stages.
 internal const val waitingStatus = "Waiting for the other phone…"
 internal const val listeningPrefix = "Listening to "
 internal const val talkingPrefix = "Talking to "
+internal const val sendingStatus = "Sending voice recording…"
 internal enum class CallResult { COMPLETED, MISSED, REJECTED, FAILED }
 internal data class CallRecord(
     val id: String, val peer: Peer, val outgoing: Boolean, val startedAt: Long, val durationMillis: Long, val result: CallResult,
     val mode: VoiceMode = VoiceMode.WALKIE_TALKIE
 )
-internal data class VoiceFrame(val kind: VoiceKind, val id: UUID, val sequence: Int = 0, val audio: ByteArray = byteArrayOf()) {
+internal data class VoiceFrame(val kind: VoiceKind, val id: UUID, val sequence: Int = 0, val audio: ByteArray = byteArrayOf(), val total: Int = 0) {
     fun encode(): ByteArray = encodeBytes {
         writeByte(2)
         writeByte(kind.ordinal)
@@ -32,6 +34,12 @@ internal data class VoiceFrame(val kind: VoiceKind, val id: UUID, val sequence: 
         if (kind == VoiceKind.AUDIO) {
             writeInt(sequence)
             write(audio)
+        } else if (kind == VoiceKind.RECORD_CHUNK) {
+            writeInt(sequence)
+            writeInt(total)
+            write(audio)
+        } else if (kind == VoiceKind.RECORD_ACK) {
+            writeInt(sequence)
         }
     }
 
@@ -44,6 +52,17 @@ internal data class VoiceFrame(val kind: VoiceKind, val id: UUID, val sequence: 
                 val sequence = readInt()
                 require(sequence in 0 until maxCallFrames)
                 VoiceFrame(kind, id, sequence, ByteArray(voiceFrameSamples).also(::readFully))
+            } else if (kind == VoiceKind.RECORD_CHUNK) {
+                val offset = readInt()
+                val total = readInt()
+                require(total in 1..maxTalkFrames && offset in 0 until total && offset % framesPerVoiceChunk == 0)
+                val bytes = ByteArray(minOf(framesPerVoiceChunk, total - offset) * voiceFrameSamples).also(::readFully)
+                require(available() == 0)
+                VoiceFrame(kind, id, offset, bytes, total)
+            } else if (kind == VoiceKind.RECORD_ACK) {
+                val next = readInt()
+                require(next in 1..maxTalkFrames && available() == 0)
+                VoiceFrame(kind, id, next)
             } else VoiceFrame(kind, id)
         }
     }
@@ -61,12 +80,13 @@ internal class Voice(
     private var current: Session? = null
     private val speaker = Executors.newSingleThreadExecutor()
     private val draining = linkedMapOf<UUID, Session>()
+    private val completedTransfers = LinkedHashMap<UUID, Pair<String, Int>>()
     private val handled = LinkedHashSet<UUID>()
 
     fun press(peer: Peer): Boolean {
         if (current != null || !friend(peer.id)) return false
-        val session = Session(UUID.randomUUID(), peer, true)
-        if (!send(peer.id, VoiceFrame(VoiceKind.OFFER, session.id))) return false
+        val session = Session(UUID.randomUUID(), peer, true, recording = true)
+        if (!send(peer.id, VoiceFrame(VoiceKind.RECORD_OFFER, session.id))) return false
         current = session
         changed(peer.id, waitingStatus)
         return true
@@ -99,18 +119,72 @@ internal class Voice(
     }
 
     fun release() {
-        current?.takeIf { it.outgoing && !it.live }?.let { session ->
-            session.capture?.close()
-            drainCapture(session)
-            val ended = send(session.peer.id, VoiceFrame(VoiceKind.END, session.id))
-            val result = if (ended && session.sentFrames > 0) CallResult.COMPLETED else CallResult.FAILED
-            finish(result, log = session.sequence > 0)
+        val session = current?.takeIf { it.outgoing && !it.live && it.transfer == null } ?: return
+        stopCapture(session)
+        val frames = synchronized(session.pending) { session.pending.toList().also { session.pending.clear() } }
+        if (frames.isEmpty()) {
+            send(session.peer.id, VoiceFrame(VoiceKind.END, session.id))
+            finish(CallResult.FAILED, log = false)
+            return
+        }
+        session.transfer = frames
+        changed(session.peer.id, sendingStatus)
+        sendRecordingChunk(session)
+    }
+
+    private fun sendRecordingChunk(session: Session) {
+        val frames = session.transfer ?: return
+        if (session.attempts >= maxTransferAttempts) {
+            abort(CallResult.FAILED)
+            return
+        }
+        val end = minOf(frames.size, session.sentFrames + framesPerVoiceChunk)
+        val bytes = ByteArray((end - session.sentFrames) * voiceFrameSamples)
+        for (i in session.sentFrames until end) {
+            frames[i].copyInto(bytes, (i - session.sentFrames) * voiceFrameSamples)
+        }
+        session.attempts++
+        session.retryAt = SystemClock.elapsedRealtime() + transferRetryMs
+        send(session.peer.id, VoiceFrame(VoiceKind.RECORD_CHUNK, session.id, session.sentFrames, bytes, frames.size))
+    }
+
+    private fun receiveRecordingChunk(peer: Peer, frame: VoiceFrame, session: Session?) {
+        val completed = completedTransfers[frame.id]
+        if (completed?.first == peer.id && completed.second == frame.total) {
+            send(peer.id, VoiceFrame(VoiceKind.RECORD_ACK, frame.id, completed.second))
+            return
+        }
+        val receiving = session?.takeIf { it.id == frame.id && it.peer.id == peer.id && it.recording && !it.outgoing }
+            ?: return
+        if (!receiving.assembly.accept(frame.sequence, frame.total, frame.audio)) return
+        val next = receiving.assembly.next
+        receiving.lastAudio = SystemClock.elapsedRealtime()
+        send(peer.id, VoiceFrame(VoiceKind.RECORD_ACK, frame.id, next))
+        if (receiving.assembly.complete) {
+            completedTransfers[frame.id] = peer.id to next
+            if (completedTransfers.size > 32) completedTransfers.remove(completedTransfers.keys.first())
+            receiving.receivedFrames = next
+            startSpeaker(receiving, receiving.assembly.recording())
+            drainPlayback(receiving)
         }
     }
 
     fun receive(peer: Peer, frame: VoiceFrame) {
         if (!friend(peer.id)) return
         val session = current
+        if (frame.kind == VoiceKind.RECORD_CHUNK) {
+            receiveRecordingChunk(peer, frame, session)
+            return
+        }
+        if (frame.kind == VoiceKind.RECORD_ACK) {
+            val outgoing = session?.takeIf { it.id == frame.id && it.peer.id == peer.id && it.outgoing } ?: return
+            val frames = outgoing.transfer ?: return
+            if (frame.sequence != minOf(frames.size, outgoing.sentFrames + framesPerVoiceChunk)) return
+            outgoing.sentFrames = frame.sequence
+            outgoing.attempts = 0
+            if (outgoing.sentFrames == frames.size) finish(CallResult.COMPLETED) else sendRecordingChunk(outgoing)
+            return
+        }
         if (frame.kind == VoiceKind.CALL_OFFER) {
             if (!rememberOffer(frame.id)) return
             if (session != null) {
@@ -121,7 +195,7 @@ internal class Voice(
             callChanged(LiveCall(peer, LiveCallPhase.INCOMING))
             return
         }
-        if (frame.kind == VoiceKind.OFFER) {
+        if (frame.kind == VoiceKind.OFFER || frame.kind == VoiceKind.RECORD_OFFER) {
             if (!rememberOffer(frame.id)) return
             if (session != null) {
                 if (session.live || !session.outgoing || session.ready || session.peer.id != peer.id || session.id < frame.id) {
@@ -131,9 +205,9 @@ internal class Voice(
                 }
                 finish(CallResult.REJECTED)
             }
-            val receiving = Session(frame.id, peer, false)
+            val receiving = Session(frame.id, peer, false, recording = frame.kind == VoiceKind.RECORD_OFFER)
             current = receiving
-            startSpeaker(receiving)
+            if (!receiving.recording) startSpeaker(receiving)
             if (!send(peer.id, VoiceFrame(VoiceKind.READY, frame.id))) {
                 finish(CallResult.FAILED)
                 return
@@ -163,7 +237,7 @@ internal class Voice(
         }
         when (frame.kind) {
             VoiceKind.READY -> if (session.outgoing && !session.ready) startMicrophone(session)
-            VoiceKind.END -> if (session.outgoing) finish(CallResult.FAILED) else drainPlayback(session)
+            VoiceKind.END -> if (session.outgoing || session.recording) finish(CallResult.FAILED, log = !session.recording) else drainPlayback(session)
             VoiceKind.BUSY -> if (session.outgoing) finish(CallResult.REJECTED)
             else -> Unit
         }
@@ -181,8 +255,8 @@ internal class Voice(
         startMicrophone(session)
     }
 
-    private fun startSpeaker(session: Session) {
-        session.playback = VoicePlayback(speaker) { played ->
+    private fun startSpeaker(session: Session, recording: List<ByteArray>? = null) {
+        session.playback = VoicePlayback(speaker, session.live, recording) { played ->
             handler.post {
                 if (!played && current === session) abort(CallResult.FAILED)
                 else if (draining.remove(session.id) != null && session.receivedFrames > 0) {
@@ -198,17 +272,31 @@ internal class Voice(
         if (session.live) {
             if (!session.ready && time - session.started >= callTimeout) abort(CallResult.MISSED)
             else if (session.ready && (time - session.lastAudio >= 6500 || time - session.lastCapture >= 6500)) abort(CallResult.FAILED)
-            else if (session.ready && time - session.connectedAt >= maxCallFrames * 20L) endCall()
+            return
+        }
+        if (session.transfer != null) {
+            if (time >= session.retryAt) sendRecordingChunk(session)
+            return
+        }
+        if (session.recording && !session.outgoing) {
+            // Allow up to a full minute to record before the first chunk is sent.
+            val timeout = if (session.assembly.next == 0) 75_000 else 15_000
+            if (time - session.lastAudio > timeout) abort(CallResult.FAILED, log = false)
             return
         }
         if (time - session.started > 60_000) {
             if (session.outgoing) release() else abort(CallResult.FAILED)
         } else if (session.outgoing && ((!session.ready && time - session.started > 6000) ||
-                (session.ready && time - session.lastAudio > 3500))) {
+                (session.ready && time - (if (session.recording) session.lastCapture else session.lastAudio) > 3500))) {
             abort(CallResult.FAILED)
         } else if (!session.outgoing && time - session.lastAudio > 6500) {
             abort(if (session.receivedFrames == 0) CallResult.MISSED else CallResult.FAILED)
         }
+    }
+
+    fun routeChanged(reachable: Set<String>) {
+        val session = current ?: return
+        if (session.peer.id !in reachable && !session.recording) abort(CallResult.FAILED)
     }
 
     fun revoke(peerId: String) {
@@ -223,11 +311,19 @@ internal class Voice(
 
     private fun startMicrophone(session: Session) {
         try {
+            synchronized(session.pending) { session.capturing = true }
             session.capture = VoiceCapture({ audio ->
                 val shouldPost = synchronized(session.pending) {
-                    if (session.pending.size >= 24) session.pending.removeFirst()
-                    session.pending.addLast(audio)
-                    session.pending.size == 1
+                    if (!session.capturing) false
+                    else if (session.recording) {
+                        session.lastCapture = SystemClock.elapsedRealtime()
+                        if (session.pending.size < maxTalkFrames) session.pending.addLast(audio)
+                        false
+                    } else {
+                        if (session.pending.size >= 24) session.pending.removeFirst()
+                        session.pending.addLast(audio)
+                        session.pending.size == 1
+                    }
                 }
                 if (shouldPost) handler.post { if (current === session) drainCapture(session) }
             }, { handler.post { if (current === session) abort(CallResult.FAILED) } })
@@ -235,16 +331,22 @@ internal class Voice(
             session.lastAudio = SystemClock.elapsedRealtime()
             session.lastCapture = session.lastAudio
             session.connectedAt = session.lastAudio
-            if (session.live) callChanged(LiveCall(session.peer, LiveCallPhase.ACTIVE))
+            if (session.live) callChanged(LiveCall(session.peer, LiveCallPhase.ACTIVE, session.connectedAt))
             else changed(session.peer.id, "$talkingPrefix${session.peer.name}")
         } catch (_: Exception) {
             abort(CallResult.FAILED)
         }
     }
 
-    private fun abort(result: CallResult) {
+    private fun abort(result: CallResult, log: Boolean = true) {
         current?.let { send(it.peer.id, VoiceFrame(VoiceKind.END, it.id)) }
-        finish(result)
+        finish(result, log)
+    }
+
+    private fun stopCapture(session: Session) {
+        synchronized(session.pending) { session.capturing = false }
+        session.capture?.close()
+        session.capture = null
     }
 
     private fun drainCapture(session: Session) {
@@ -275,7 +377,7 @@ internal class Voice(
     private fun finish(result: CallResult, log: Boolean = true) {
         val completed = current ?: return
         current = null
-        completed.capture?.close()
+        stopCapture(completed)
         completed.playback?.close()
         if (completed.live) callChanged(null) else changed(null, null)
         if (log) log(completed, result)
@@ -292,18 +394,24 @@ internal class Voice(
     }
 
     private class Session(
-        val id: UUID, val peer: Peer, val outgoing: Boolean, val mode: VoiceMode = VoiceMode.WALKIE_TALKIE
+        val id: UUID, val peer: Peer, val outgoing: Boolean, val mode: VoiceMode = VoiceMode.WALKIE_TALKIE,
+        val recording: Boolean = false
     ) {
         val live get() = mode == VoiceMode.LIVE_CALL
         val started = SystemClock.elapsedRealtime()
         val wall = System.currentTimeMillis()
         var lastAudio = started
-        var lastCapture = started
+        @Volatile var lastCapture = started
         var connectedAt = 0L
         var receivedFrames = 0
         var sequence = 0
         var sentFrames = 0
         val pending = ArrayDeque<ByteArray>()
+        val assembly = VoiceAssembly()
+        var capturing = false
+        var transfer: List<ByteArray>? = null
+        var attempts = 0
+        var retryAt = 0L
         var ready = false
         var capture: VoiceCapture? = null
         var playback: VoicePlayback? = null

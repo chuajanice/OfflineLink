@@ -5,7 +5,7 @@ OfflineLink is an Android app for exchanging text, push-to-talk voice, and exper
 ## Build and install
 
 1. Install Android Studio with JDK 17 and Android SDK Platform 35. Open the repository and let Gradle download its build dependencies.
-2. Install the app on phones running Android 12 or later with Bluetooth Classic support. Select the `app` configuration in Android Studio and click **Run**, or build with `./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug`. On Windows, use `.\gradlew.bat` in place of `./gradlew`. The APK is at `app/build/outputs/apk/debug/app-debug.apk`.
+2. Install the same 0.8.0 build on every phone used for the updated Walkie-Talkie protocol. Install the app on phones running Android 12 or later with Bluetooth Classic support. Select the `app` configuration in Android Studio and click **Run**, or build with `./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug`. On Windows, use `.\gradlew.bat` in place of `./gradlew`. The APK is at `app/build/outputs/apk/debug/app-debug.apk`.
 3. Installing a new version over the same package with the same signing key preserves local profiles, contacts, messages, and call history.
 
 ## Connect two phones
@@ -14,8 +14,8 @@ OfflineLink is an Android app for exchanging text, push-to-talk voice, and exper
 2. On both phones, open **Devices**, enable background connection, and grant **Nearby devices** access. Keep Devices open for the first connection, then select the paired phone from one side.
 3. Open **Friend requests** from Devices or **Friends → Requests**. Send a request from **Add a friend**. The recipient can compare the fingerprint shown on the sender’s **Home** and accept under **Received**. A sent request is the sender’s consent. Both phones must recognize the friendship before they can exchange messages or voice.
 4. Start a text conversation from **Friends**. After the first text, the conversation appears in **Chats** with a recent-message preview. Offline conversations remain readable.
-5. For push-to-talk, open **Walkie-Talkie** from Home or Chats. Choose an online friend, grant microphone access, and hold **Hold to talk**. **Voice history** groups nearby bursts with the same friend.
-6. For a live call, open a friend’s text chat and tap the phone icon in the chat header. The recipient taps **Answer** or **Decline**. Both phones need microphone access, and both users can talk after acceptance. Keep OfflineLink open during the call and tap **End call** to finish. Live calls are experimental and have a ten-minute limit. Use headphones for clearer audio.
+5. For push-to-talk, open **Walkie-Talkie** from Home or Chats. Choose an online friend, grant microphone access, and hold **Hold to talk**. Release to send. The other phone plays the recording after all chunks arrive. **Voice history** groups nearby bursts with the same friend.
+6. For a live call, open a friend’s text chat and tap the phone icon in the chat header. The recipient taps **Answer** or **Decline**. Both phones need microphone access, and both users can talk after acceptance. Tap **End call** to finish. The call can continue while the screen is locked or another app is open after starting or answering in OfflineLink. Use the ongoing call notification to return, or grant optional overlay permission for a floating card. Force-stopping the app, Android stopping its service, or losing the Bluetooth route can end a call. Use headphones for clearer audio.
 
 **Settings → About** explains pairing, alerts, and relaying. OfflineLink remembers directly connected friends for reconnection. If an existing friend stays unavailable, connect once manually and check that the phones’ clocks agree within about two minutes.
 
@@ -42,7 +42,7 @@ Open **Settings → Appearance** to choose System, Light, or Dark mode, and an a
 
 - The app uses secure Bluetooth Classic RFCOMM and authenticates peers using a signed challenge and Android Keystore identities. First-time contacts can compare fingerprints. Signed route announcements and end-to-end encryption protect message and voice content along relay paths.
 - Route cost includes hops, estimated round-trip time, missed probes, and a low-battery penalty. Messages are limited to six links per route. Text delivery retries are bounded. A failed text can be sent again once a route is available.
-- Walkie-talkie bursts are half-duplex and limited to one minute. Live calls are full-duplex. Voice recordings are not stored. SQLite stores local contact and message history, with encrypted message bodies, plus local call history.
+- Walkie-Talkie recordings are limited to one minute and held in memory while protected chunks are acknowledged end to end. Missing acknowledgments trigger bounded retries. The receiver plays only a complete recording, and the app does not keep an audio file. Live calls still stream full-duplex audio in real time. SQLite stores local contact and message history, with encrypted message bodies, plus local call history.
 
 ## Physical testing
 

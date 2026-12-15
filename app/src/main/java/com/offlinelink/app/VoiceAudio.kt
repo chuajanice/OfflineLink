@@ -11,6 +11,8 @@ import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 internal const val voiceFrameSamples = 160
 private const val sampleRate = 8000
@@ -80,7 +82,21 @@ internal class VoiceCapture(onAudio: (ByteArray) -> Unit, onFailure: () -> Unit)
     }
 }
 
-internal class VoicePlayback(executor: Executor, private val onFinished: (Boolean) -> Unit) : Closeable {
+internal fun boostPlayback(samples: ShortArray): ShortArray {
+    val peak = samples.maxOfOrNull { abs(it.toInt()) } ?: 0
+    if (peak == 0) return samples
+    val gain = minOf(2.5, 30_000.0 / peak).coerceAtLeast(1.0)
+    for (i in samples.indices) samples[i] = (samples[i] * gain).roundToInt().toShort()
+    return samples
+}
+
+internal class VoicePlayback(
+    executor: Executor,
+    private val live: Boolean,
+    recording: List<ByteArray>?,
+    private val onFinished: (Boolean) -> Unit
+) : Closeable {
+    private val recordedFrames = recording?.iterator()
     private val guard = Object()
     private val buffer = VoiceBuffer()
     @Volatile private var stopped = false
@@ -100,7 +116,8 @@ internal class VoicePlayback(executor: Executor, private val onFinished: (Boolea
             val minimum = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
             check(minimum > 0)
             val player = AudioTrack.Builder()
-                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(
+                    if (live) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                 .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setSampleRate(sampleRate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
@@ -109,9 +126,10 @@ internal class VoicePlayback(executor: Executor, private val onFinished: (Boolea
                 .build()
             track = player
             player.setStartThresholdInFrames(voiceFrameSamples)
+            player.setVolume(AudioTrack.getMaxVolume())
             player.play()
             while (!stopped) {
-                val samples = MuLaw.decode(audio)
+                val samples = boostPlayback(MuLaw.decode(audio))
                 var offset = 0
                 var writeDeadline = now() + 500
                 while (offset < samples.size && !stopped) {
@@ -145,13 +163,14 @@ internal class VoicePlayback(executor: Executor, private val onFinished: (Boolea
 
     private fun waitForPlayedSamples(player: AudioTrack, written: Long) {
         val deadline = now() + player.bufferSizeInFrames * 1000L / sampleRate + 350
-        while (!stopped && player.playbackHeadPosition.toLong() < written) {
+        while (!stopped && Integer.toUnsignedLong(player.playbackHeadPosition) < written) {
             check(now() < deadline) { "Audio output stopped advancing" }
             Thread.sleep(10)
         }
     }
 
     private fun nextFrame(starting: Boolean): ByteArray? = synchronized(guard) {
+        recordedFrames?.let { return if (!stopped && it.hasNext()) it.next() else null }
         var gapUntil = Long.MAX_VALUE
         while (!stopped) {
             val time = now()
@@ -162,11 +181,11 @@ internal class VoicePlayback(executor: Executor, private val onFinished: (Boolea
                 if (endingAt == Long.MAX_VALUE) guard.wait() else guard.wait((endingAt - time).coerceAtLeast(1))
                 continue
             }
-            if (starting && buffer.size < 3 && time < firstFrameAt + 60 && !endReached) {
-                guard.wait((minOf(firstFrameAt + 60, endingAt) - time).coerceAtLeast(1))
+            if (starting && buffer.size < 6 && time < firstFrameAt + 120 && !endReached) {
+                guard.wait((minOf(firstFrameAt + 120, endingAt) - time).coerceAtLeast(1))
                 continue
             }
-            if (gapUntil == Long.MAX_VALUE) gapUntil = time + 60
+            if (gapUntil == Long.MAX_VALUE) gapUntil = time + 120
             buffer.poll(endReached || time >= gapUntil)?.let { return it }
             guard.wait((minOf(gapUntil, endingAt) - time).coerceAtLeast(1))
         }

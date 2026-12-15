@@ -50,6 +50,13 @@ class OfflineLinkService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var wakeLock: PowerManager.WakeLock? = null
     private var registered = false
+    private var callMic = false
+    private val overlay by lazy { OngoingCallOverlay(this) }
+    private val setCallMic: (Boolean) -> Boolean = { enabled ->
+        val previous = callMic
+        callMic = enabled
+        runCatching { foreground() }.isSuccess.also { if (!it) callMic = previous }
+    }
     private val radioEvents = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             model.setRadioOn(context.bluetoothRadioOn())
@@ -60,6 +67,7 @@ class OfflineLinkService : Service() {
 
     @SuppressLint("WakelockTimeout")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == endCallAction) model.endCall()
         if (intent?.action == stopAction) model.setAutomaticBluetooth(false)
         val state = model.state.value
         if (!state.automaticBluetooth || state.profile == null || !canUseBluetooth()) {
@@ -68,8 +76,8 @@ class OfflineLinkService : Service() {
         }
         OfflineNotifications.createChannels(this)
         try {
-            ServiceCompat.startForeground(this, serviceNotification, OfflineNotifications.service(this, bluetoothRadioOn()),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            foreground()
+            model.callMicrophone = setCallMic
             if (!registered) {
                 ContextCompat.registerReceiver(this, radioEvents, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
                     ContextCompat.RECEIVER_EXPORTED)
@@ -88,13 +96,21 @@ class OfflineLinkService : Service() {
             wakeLock = lock
             scope.launch {
                 try {
-                    model.state.map { it.radioOn to (it.bluetoothActive && (it.bluetoothCount > 0 || it.hasPairedFriends)) }
-                        .distinctUntilChanged().collect { (radioOn, keepAwake) ->
-                            if (keepAwake && !lock.isHeld) lock.acquire()
-                            if (!keepAwake && lock.isHeld) lock.release()
-                            getSystemService(NotificationManager::class.java)
-                                .notify(serviceNotification, OfflineNotifications.service(this@OfflineLinkService, radioOn))
-                        }
+                    model.state.map { state ->
+                        ServicePresentation(
+                            state.radioOn,
+                            state.bluetoothActive && (state.bluetoothCount > 0 || state.hasPairedFriends),
+                            state.liveCall?.takeIf { it.phase != LiveCallPhase.INCOMING },
+                            state.activityVisible
+                        )
+                    }.distinctUntilChanged().collect { state ->
+                        if (state.keepAwake && !lock.isHeld) lock.acquire()
+                        if (!state.keepAwake && lock.isHeld) lock.release()
+                        getSystemService(NotificationManager::class.java).notify(
+                            serviceNotification, OfflineNotifications.service(this@OfflineLinkService, state.radioOn, state.call)
+                        )
+                        overlay.show(state.call?.takeUnless { state.appVisible })
+                    }
                 } finally {
                     if (lock.isHeld) lock.release()
                 }
@@ -103,7 +119,21 @@ class OfflineLinkService : Service() {
         return START_STICKY
     }
 
+    private data class ServicePresentation(
+        val radioOn: Boolean, val keepAwake: Boolean, val call: LiveCall?, val appVisible: Boolean
+    )
+
+    private fun foreground() {
+        val types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+            (if (callMic) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
+        val state = model.state.value
+        val call = state.liveCall?.takeIf { it.phase != LiveCallPhase.INCOMING }
+        ServiceCompat.startForeground(this, serviceNotification, OfflineNotifications.service(this, bluetoothRadioOn(), call), types)
+    }
+
     override fun onDestroy() {
+        if (model.callMicrophone === setCallMic) model.callMicrophone = null
+        overlay.show(null)
         if (registered) unregisterReceiver(radioEvents)
         scope.cancel()
         wakeLock?.let { if (it.isHeld) it.release() }
@@ -114,6 +144,7 @@ class OfflineLinkService : Service() {
 
     internal companion object {
         const val stopAction = "com.offlinelink.app.STOP_CONNECTIONS"
+        const val endCallAction = "com.offlinelink.app.END_CALL"
         private const val serviceNotification = 10
     }
 }
@@ -130,6 +161,7 @@ internal object OfflineNotifications {
     private const val links = "offlinelink_links"
     private const val events = "offlinelink_events"
     internal const val messages = "offlinelink_messages_v1"
+    internal const val openCall = "com.offlinelink.app.OPEN_CALL"
     internal const val openPeer = "com.offlinelink.app.OPEN_PEER"
 
     fun createChannels(context: Context) {
@@ -148,7 +180,23 @@ internal object OfflineNotifications {
         ))
     }
 
-    fun service(context: Context, radioOn: Boolean): Notification {
+    fun service(context: Context, radioOn: Boolean, call: LiveCall? = null): Notification {
+        if (call != null) {
+            val end = PendingIntent.getService(context, 3, Intent(context, OfflineLinkService::class.java)
+                .setAction(OfflineLinkService.endCallAction), PendingIntent.FLAG_IMMUTABLE)
+            val full = PendingIntent.getActivity(context, 4, callIntent(context), PendingIntent.FLAG_IMMUTABLE)
+            return Notification.Builder(context, links)
+                .setSmallIcon(R.drawable.offlinelink_notification)
+                .setCategory(Notification.CATEGORY_CALL)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setContentTitle(call.peer.name)
+                .setContentText(if (call.phase == LiveCallPhase.ACTIVE) "OfflineLink call in progress" else "Calling…")
+                .setContentIntent(full)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .addAction(Notification.Action.Builder(null, "End call", end).build())
+                .build()
+        }
         val stop = PendingIntent.getService(context, 1, Intent(context, OfflineLinkService::class.java)
             .setAction(OfflineLinkService.stopAction), PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(context, links)
@@ -201,6 +249,10 @@ internal object OfflineNotifications {
 
     private fun alertsAllowed(context: Context): Boolean = Build.VERSION.SDK_INT < 33 ||
         context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+
+    fun callIntent(context: Context): Intent = Intent(context, MainActivity::class.java)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        .putExtra(openCall, true)
 
     private fun openApp(context: Context, peerId: String? = null): PendingIntent {
         val intent = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)

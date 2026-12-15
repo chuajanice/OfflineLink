@@ -26,6 +26,7 @@ internal data class LinkUi(
     val contacts: List<Contact> = emptyList(),
     val calls: List<CallRecord> = emptyList(),
     val liveCall: LiveCall? = null,
+    val activityVisible: Boolean = false,
     val conversations: List<ConversationSummary> = emptyList(),
     val voicePeer: String? = null,
     val voiceStatus: String? = null,
@@ -59,6 +60,7 @@ internal class OfflineLinkModel(private val application: Application) {
     private var mesh: Mesh? = null
     private var lastContactSync = 0L
     @Volatile private var activityVisible = false
+    var callMicrophone: ((Boolean) -> Boolean)? = null
 
     private val voice = Voice(handler,
         send = { id, frame -> mesh?.send(id, frame.encode(), frame.kind == VoiceKind.AUDIO) == true },
@@ -67,6 +69,7 @@ internal class OfflineLinkModel(private val application: Application) {
         callChanged = { call ->
             val previous = state.value.liveCall
             mutable.value = mutable.value.copy(liveCall = call)
+            if (call == null) callMicrophone?.invoke(false)
             if (call == null && previous?.phase == LiveCallPhase.ACTIVE) notice("Call ended.")
             if (call?.phase == LiveCallPhase.INCOMING) {
                 if (!activityVisible) OfflineNotifications.event(application, 13, "Voice call from ${call.peer.name}")
@@ -80,8 +83,12 @@ internal class OfflineLinkModel(private val application: Application) {
                 store.saveCall(call)
                 mutable.value = mutable.value.copy(calls = store.calls())
             }
-            if (call.outgoing && call.result != CallResult.COMPLETED && call.mode == VoiceMode.WALKIE_TALKIE) {
-                notice(if (call.result == CallResult.REJECTED) "${call.peer.name} is busy." else "The voice session could not finish.")
+            if (call.outgoing && call.mode == VoiceMode.WALKIE_TALKIE) {
+                notice(when (call.result) {
+                    CallResult.COMPLETED -> "Voice recording delivered."
+                    CallResult.REJECTED -> "${call.peer.name} is busy."
+                    else -> "The full voice recording could not be confirmed."
+                })
             } else if (call.outgoing && call.mode == VoiceMode.LIVE_CALL) {
                 when (call.result) {
                     CallResult.MISSED -> notice("No answer from ${call.peer.name}.")
@@ -110,10 +117,8 @@ internal class OfflineLinkModel(private val application: Application) {
 
     fun setActivityVisible(visible: Boolean) {
         activityVisible = visible
-        if (!visible) {
-            voice.release()
-            voice.endCall(preserveIncoming = true)
-        } else refreshPairedPhones()
+        mutable.value = mutable.value.copy(activityVisible = visible)
+        if (!visible) voice.release() else refreshPairedPhones()
     }
 
     fun setDevicesVisible(visible: Boolean) {
@@ -263,8 +268,7 @@ internal class OfflineLinkModel(private val application: Application) {
         val before = state.value.reachable
         mutable.value = mutable.value.copy(reachable = reachable)
         reachable.keys.filter { it !in before }.forEach(::syncContact)
-        state.value.voicePeer?.takeIf { it !in reachable }?.let(voice::revoke)
-        state.value.liveCall?.peer?.id?.takeIf { it !in reachable }?.let(voice::revoke)
+        voice.routeChanged(reachable.keys)
     }
 
     private fun syncContact(id: String) = useStore {
@@ -288,15 +292,30 @@ internal class OfflineLinkModel(private val application: Application) {
     fun startCall(peerId: String) {
         val peer = state.value.reachable[peerId]?.peer ?: return
         if (!canUseMicrophone() || !isFriend(peerId)) return
-        if (!voice.call(peer)) notice("End the current voice session before starting a call.")
+        if (state.value.liveCall != null || state.value.voicePeer != null) {
+            notice("End the current voice session before starting a call.")
+            return
+        }
+        if (!enableCallMicrophone()) return
+        if (!voice.call(peer)) {
+            callMicrophone?.invoke(false)
+            notice("The friend could not be reached for this call.")
+        }
     }
 
     fun answerCall() {
         val call = state.value.liveCall?.takeIf { it.phase == LiveCallPhase.INCOMING } ?: return
         if (canUseMicrophone() && isFriend(call.peer.id) && call.peer.id in state.value.reachable) {
+            if (!enableCallMicrophone()) return
             viewConversation(call.peer.id)
             voice.answerCall()
         }
+    }
+
+    private fun enableCallMicrophone(): Boolean {
+        if (callMicrophone?.invoke(true) == true) return true
+        notice("Android could not start call audio. Keep OfflineLink visible and try again.")
+        return false
     }
 
     fun endCall() = voice.endCall()

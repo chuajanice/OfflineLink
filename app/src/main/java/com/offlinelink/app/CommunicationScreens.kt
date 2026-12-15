@@ -188,7 +188,7 @@ internal fun NewChatScreen(state: LinkUi, openChat: (String) -> Unit, back: () -
 
 /** What the walkie-talkie control can do right now. Derived from the real voice state. */
 internal enum class TalkStage(val label: String) {
-    READY("Ready"), CONNECTING("Connecting"), TALKING("Transmitting"), RECEIVING("Receiving"), UNAVAILABLE("Unavailable")
+    READY("Ready"), CONNECTING("Connecting"), TALKING("Recording"), SENDING("Sending"), RECEIVING("Receiving"), UNAVAILABLE("Unavailable")
 }
 
 internal fun talkStage(state: LinkUi, peerId: String?): TalkStage {
@@ -198,6 +198,7 @@ internal fun talkStage(state: LinkUi, peerId: String?): TalkStage {
         peerId == null || peerId !in state.reachable || state.liveCall != null -> TalkStage.UNAVAILABLE
         status == null || state.voicePeer != peerId -> TalkStage.READY
         status == waitingStatus -> TalkStage.CONNECTING
+        status == sendingStatus -> TalkStage.SENDING
         status.startsWith(talkingPrefix) -> TalkStage.TALKING
         else -> TalkStage.READY
     }
@@ -400,7 +401,7 @@ private fun StagePill(stage: TalkStage) {
     val dot = when (stage) {
         TalkStage.READY -> c.success
         TalkStage.CONNECTING -> c.warning
-        TalkStage.TALKING -> c.accentFill
+        TalkStage.TALKING, TalkStage.SENDING -> c.accentFill
         TalkStage.RECEIVING -> c.accentText
         TalkStage.UNAVAILABLE -> c.outline
     }
@@ -417,8 +418,9 @@ private fun StagePill(stage: TalkStage) {
 private fun stageHint(stage: TalkStage, name: String?, liveCall: Boolean): String = when (stage) {
     TalkStage.READY -> "Press and hold to speak${name?.let { " with $it" } ?: ""}."
     TalkStage.CONNECTING -> "Waiting for ${name ?: "your friend"} to be ready."
-    TalkStage.TALKING -> "Release to stop. Bursts can run up to one minute."
-    TalkStage.RECEIVING -> "Listen. Wait for the speaker to finish."
+    TalkStage.TALKING -> "Release to send. Recordings can run up to one minute."
+    TalkStage.SENDING -> "Waiting for the other phone to confirm the full recording."
+    TalkStage.RECEIVING -> "Playback starts once the complete recording arrives."
     TalkStage.UNAVAILABLE -> when {
         name == null -> "Choose an online friend to start."
         liveCall -> "A live call is in progress."

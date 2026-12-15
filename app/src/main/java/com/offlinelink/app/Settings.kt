@@ -216,7 +216,7 @@ internal fun AboutScreen(back: () -> Unit) {
             Panel {
                 Text("Walkie-Talkie", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Hold the talk button to speak to one online friend. Bursts are limited to one minute. " +
+                    "Hold to record for an online friend, then release to send. Recordings are limited to one minute. " +
                         "Use headphones for clearer audio.",
                     style = MaterialTheme.typography.bodyMedium
                 )
@@ -226,8 +226,8 @@ internal fun AboutScreen(back: () -> Unit) {
             Panel {
                 Text("Live calls (experimental)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Live calls are full-duplex with a ten-minute limit. Keep OfflineLink open during the call, " +
-                        "because Android may stop microphone capture when the app leaves the screen.",
+                    "Both participants can speak in a live call. The ongoing notification opens the call screen. " +
+                        "Calls depend on the Bluetooth route and Android keeping the call service active.",
                     style = MaterialTheme.typography.bodyMedium
                 )
             }

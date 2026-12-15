@@ -12,12 +12,17 @@ android {
         applicationId = "com.offlinelink.app"
         minSdk = 31
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.7.0"
+        versionCode = 9
+        versionName = "0.8.0"
         manifestPlaceholders["appLabel"] = "OfflineLink"
     }
 
-    if (providers.gradleProperty("offlineLinkRedesignTest").isPresent) {
+    if (providers.gradleProperty("offlineLinkAudioTest").isPresent) {
+        buildTypes.getByName("debug") {
+            applicationIdSuffix = ".audiotest"
+            manifestPlaceholders["appLabel"] = "OfflineLink Audio Test"
+        }
+    } else if (providers.gradleProperty("offlineLinkRedesignTest").isPresent) {
         buildTypes.getByName("debug") {
             applicationIdSuffix = ".redesigntest"
             manifestPlaceholders["appLabel"] = "OfflineLink Redesign"

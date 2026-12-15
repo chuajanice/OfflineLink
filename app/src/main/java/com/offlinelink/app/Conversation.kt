@@ -1,5 +1,10 @@
 package com.offlinelink.app
 
+import android.os.SystemClock
+import android.provider.Settings
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.delay
+import java.util.Locale
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -58,7 +63,6 @@ internal fun Conversation(
     val c = olColors()
     val peer = contact.peer
     val reachable = contact.relationship == Relationship.FRIEND && peer.id in state.reachable
-    val call = state.liveCall?.takeIf { it.peer.id == peer.id && it.phase != LiveCallPhase.INCOMING }
     val canCall = reachable && state.liveCall == null && state.voicePeer == null
     val list = rememberLazyListState()
     var draft by rememberSaveable(peer.id) { mutableStateOf("") }
@@ -89,7 +93,6 @@ internal fun Conversation(
             canCall = canCall,
             onCall = { if (microphoneAllowed) model.startCall(peer.id) else requestMic() }
         )
-        call?.let { CallBar(it, model) }
         HorizontalDivider(color = c.divider)
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -215,44 +218,44 @@ private fun DeliveryLabel(delivery: Delivery) {
     Text(text, style = MaterialTheme.typography.labelSmall, color = color)
 }
 
-/** Live call status inside a conversation. Live calls need the app open and are experimental. */
 @Composable
-internal fun CallBar(call: LiveCall, model: OfflineLinkModel) {
+internal fun OngoingCallScreen(call: LiveCall, back: () -> Unit, end: () -> Unit, requestOverlay: () -> Unit) {
     val c = olColors()
+    val context = LocalContext.current
     val active = call.phase == LiveCallPhase.ACTIVE
-    Surface(
-        color = c.accentSoft,
-        contentColor = c.onAccentSoft,
-        shape = RoundedCornerShape(20.dp),
-        modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
-    ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                AppIcon(R.drawable.ic_call, null, Modifier.size(20.dp))
-                Text(
-                    if (active) "Connected to ${call.peer.name}" else "Calling ${call.peer.name}…",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
+    var seconds by remember(call.connectedAt) { mutableStateOf(0L) }
+    LaunchedEffect(call.connectedAt) {
+        while (active) {
+            seconds = (SystemClock.elapsedRealtime() - call.connectedAt).coerceAtLeast(0L) / 1000
+            delay(1000)
+        }
+    }
+    Surface(Modifier.fillMaxSize(), color = c.background) {
+        Column(
+            Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            ScreenBar("OfflineLink call", onBack = back)
+            Spacer(Modifier.weight(1f))
+            Avatar(call.peer.name, size = 112.dp, emphasized = true)
+            Spacer(Modifier.height(20.dp))
+            Text(call.peer.name, style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center)
             Text(
-                if (active) "Live call (experimental). Keep OfflineLink open during the call."
-                else "Waiting for an answer. Keep OfflineLink open while calling.",
-                style = MaterialTheme.typography.bodyMedium
+                if (active) String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60) else "Calling…",
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.padding(top = 10.dp)
             )
-            if (active) {
-                Button(
-                    onClick = { model.endCall() },
-                    colors = ButtonDefaults.buttonColors(containerColor = c.error, contentColor = c.background),
-                    modifier = Modifier.heightIn(min = 48.dp)
-                ) {
-                    AppIcon(R.drawable.ic_close, null, Modifier.size(18.dp))
-                    Text("End call", Modifier.padding(start = 6.dp))
-                }
-            } else {
-                OutlinedButton(onClick = { model.endCall() }, modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text("Cancel call")
-                }
+            Spacer(Modifier.weight(1f))
+            if (!Settings.canDrawOverlays(context)) {
+                OutlinedButton(onClick = requestOverlay) { Text("Allow floating call card") }
+            }
+            Button(
+                onClick = end,
+                colors = ButtonDefaults.buttonColors(containerColor = c.error, contentColor = c.background),
+                modifier = Modifier.padding(top = 12.dp, bottom = 24.dp).heightIn(min = 52.dp)
+            ) {
+                AppIcon(R.drawable.ic_close, null, Modifier.size(20.dp))
+                Text(if (active) "End call" else "Cancel call", Modifier.padding(start = 8.dp))
             }
         }
     }
@@ -284,7 +287,7 @@ internal fun IncomingCallScreen(
             Text("Incoming live call", style = MaterialTheme.typography.titleMedium, color = c.textPrimary,
                 modifier = Modifier.padding(top = 8.dp))
             Text(
-                "Experimental. Keep OfflineLink open during the call.",
+                "Calls use the active Bluetooth route.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = c.textSecondary,
                 textAlign = TextAlign.Center,

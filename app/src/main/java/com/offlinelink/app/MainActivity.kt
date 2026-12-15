@@ -7,6 +7,8 @@ import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
+import android.net.Uri
+import android.view.WindowManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -66,6 +68,7 @@ import androidx.compose.material3.OutlinedButton
 class MainActivity : ComponentActivity() {
     private lateinit var model: OfflineLinkModel
     private val appearance by lazy { AppearancePrefs(this) }
+    private var openCallRequest by mutableStateOf(0)
     private var microphoneAllowed by mutableStateOf(false)
     private var notificationsAllowed by mutableStateOf(false)
     private var bluetoothPermitted by mutableStateOf(false)
@@ -91,6 +94,12 @@ class MainActivity : ComponentActivity() {
             val state by model.state.collectAsState()
             val prefs by appearance.state.collectAsState()
             LaunchedEffect(state.profile?.id) { resumeCommunication() }
+            DisposableEffect(state.liveCall?.phase) {
+                if (state.liveCall?.phase == LiveCallPhase.ACTIVE) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+                onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+            }
             OfflineLinkTheme(prefs) {
                 val dark = LocalOLColors.current.isDark
                 LaunchedEffect(dark) { applySystemBars(dark) }
@@ -103,6 +112,10 @@ class MainActivity : ComponentActivity() {
                     microphoneAllowed = microphoneAllowed,
                     notificationsAllowed = notificationsAllowed,
                     bluetoothPermitted = bluetoothPermitted,
+                    openCallRequest = openCallRequest,
+                    requestOverlay = {
+                        startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                    },
                     startBluetooth = {
                         if (canUseBluetooth()) enableCommunication()
                         else nearbyPermissions.launch(Manifest.permission.BLUETOOTH_CONNECT)
@@ -136,6 +149,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openNotification(intent: Intent) {
+        if (intent.getBooleanExtra(OfflineNotifications.openCall, false)) {
+            openCallRequest++
+            intent.removeExtra(OfflineNotifications.openCall)
+        }
         intent.getStringExtra(OfflineNotifications.openPeer)?.let { id ->
             if (model.state.value.contacts.any { it.peer.id == id }) model.viewConversation(id)
             intent.removeExtra(OfflineNotifications.openPeer)
@@ -203,6 +220,8 @@ private fun LinkScreen(
     stopBluetooth: () -> Unit,
     requestMic: () -> Unit,
     requestAlerts: () -> Unit,
+    openCallRequest: Int,
+    requestOverlay: () -> Unit,
     openBluetooth: () -> Unit
 ) {
     val c = olColors()
@@ -211,6 +230,10 @@ private fun LinkScreen(
     var walkiePeer by rememberSaveable { mutableStateOf<String?>(null) }
     val liveCall = state.liveCall
     val incoming = liveCall?.takeIf { it.phase == LiveCallPhase.INCOMING }
+    val outgoingOrActive = liveCall?.takeUnless { it.phase == LiveCallPhase.INCOMING }
+    var showCall by rememberSaveable { mutableStateOf(false) }
+    val fullCall = outgoingOrActive?.takeIf { showCall }
+    LaunchedEffect(outgoingOrActive?.peer?.id, openCallRequest) { showCall = outgoingOrActive != null }
     val canPair = state.profile != null && tab == AppTab.DEVICES && state.openPeerId == null && detail == null
     DisposableEffect(model, canPair) {
         model.setDevicesVisible(canPair)
@@ -229,9 +252,10 @@ private fun LinkScreen(
             model.notice(null)
         }
     }
-    BackHandler(enabled = incoming != null || state.openPeerId != null || detail != null || tab != AppTab.HOME) {
+    BackHandler(enabled = incoming != null || fullCall != null || state.openPeerId != null || detail != null || tab != AppTab.HOME) {
         when {
             incoming != null -> model.endCall()
+            fullCall != null -> showCall = false
             state.openPeerId != null -> model.viewConversation(null)
             detail != null -> detail = parentOf(detail)
             else -> tab = AppTab.HOME
@@ -271,7 +295,7 @@ private fun LinkScreen(
                 Column(Modifier.widthIn(max = 720.dp).fillMaxSize()) {
                     val profile = state.profile
                     val openContact = state.contacts.firstOrNull { it.peer.id == state.openPeerId }
-                    if (liveCall != null && incoming == null && openContact?.peer?.id != liveCall.peer.id) {
+                    if (outgoingOrActive != null && fullCall == null) {
                         Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                             Surface(
                                 color = c.accentSoft,
@@ -280,8 +304,8 @@ private fun LinkScreen(
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Text(
-                                    if (liveCall.phase == LiveCallPhase.ACTIVE) "Live call in progress"
-                                    else "Calling ${liveCall.peer.name}…",
+                                    if (outgoingOrActive.phase == LiveCallPhase.ACTIVE) "Call with ${outgoingOrActive.peer.name}"
+                                    else "Calling ${outgoingOrActive.peer.name}…",
                                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.SemiBold,
@@ -289,11 +313,11 @@ private fun LinkScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            TextButton(onClick = { model.viewConversation(liveCall.peer.id) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                            TextButton(onClick = { showCall = true }, modifier = Modifier.heightIn(min = 48.dp)) {
                                 Text("Return to call")
                             }
                             TextButton(onClick = { model.endCall() }, modifier = Modifier.heightIn(min = 48.dp)) {
-                                Text(if (liveCall.phase == LiveCallPhase.ACTIVE) "End call" else "Cancel")
+                                Text(if (outgoingOrActive.phase == LiveCallPhase.ACTIVE) "End call" else "Cancel")
                             }
                         }
                     }
@@ -394,6 +418,11 @@ private fun LinkScreen(
                     }
                 }
             }
+        }
+        fullCall?.let {
+            OngoingCallScreen(
+                it, back = { showCall = false }, end = { model.endCall() }, requestOverlay = requestOverlay
+            )
         }
         // Incoming calls take over the whole screen so Answer and Decline cannot be missed.
         incoming?.let { call ->
